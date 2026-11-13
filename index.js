@@ -1,0 +1,552 @@
+/**
+ * `@local/dsh-readable-preset` — read, load, and unload AgentPresets from a
+ * session that is already running.
+ *
+ * DSH composes a session's preset once, before its first turn: after that the
+ * shipped surface refuses a switch, and every other preset stays a YAML
+ * declaration in a profile patch. This package turns those declarations into
+ * something a model can actually use:
+ *
+ * - `list_agent_presets` reads every declared preset, its state, and the tools
+ *   each one composes. It is available even in a composition that has no other
+ *   tools, so a bare session can bootstrap itself into any mode.
+ * - `load_agent_preset` rebinds the calling session to another preset
+ *   generation (tools and persona swap at the next step) and returns that
+ *   preset's declaration — persona prompt included — as the tool result, the
+ *   way reading a file returns its text.
+ * - `unload_agent_preset` rebinds the session to the preset it started with.
+ *   The loaded prompt stays in the conversation; only the capability is
+ *   removed.
+ *
+ * The same three operations back the Client half's mode switch, through the
+ * HTTP entry points below, so the button and the tools never disagree.
+ *
+ * Loadedness is derived, never stored: a session is "loaded" when its live
+ * composition differs from the preset recorded in its immutable header. A
+ * restart resolves the header preset again, so a load does not outlive the
+ * process and the session log stays untouched.
+ *
+ * @module @local/dsh-readable-preset
+ */
+
+import { randomUUID } from 'node:crypto'
+
+/** Cordis plugin name. */
+export const name = 'readable-preset'
+
+/** Host services this package needs. */
+export const inject = ['tools', 'agentPresets', 'agents', 'sessionProjections', 'webServer']
+
+/** Token endpoint the Client reads before it may call the write endpoint. */
+const TOKEN_PATH = '/readable-preset/token'
+/** Cheap live state: the session's recorded and running preset. */
+const STATE_PATH = '/readable-preset/state'
+/** The preset roster, with each preset's composed tool names. */
+const PRESETS_PATH = '/readable-preset/presets'
+/** Load / unload entry point shared with the mode switch. */
+const APPLY_PATH = '/readable-preset/apply'
+/** Upper bound on one request body; the payload is a session id and a mode. */
+const MAX_BODY_BYTES = 8192
+
+/** One model-facing text block. */
+function textBlock(text) {
+  return [{ type: 'text', text }]
+}
+
+/** Report one thrown value as a single line. */
+function reasonOf(error) {
+  if (error instanceof Error) return error.message
+  return String(error)
+}
+
+/**
+ * Read the preset a session is *recorded* as running.
+ *
+ * The `agentPreset` projection is the durable answer: it starts from the
+ * immutable header and advances with every sanctioned selection, so a switch
+ * made on the new-session screen is remembered while a runtime load — which
+ * writes no event — is not. The header alone is wrong here, because it keeps
+ * the preset the session was created with even after a legitimate switch.
+ *
+ * @param ctx - Host context with the projection registry.
+ * @param agent - the calling agent.
+ * @returns its recorded preset id, or undefined for a preset-free composition.
+ */
+function recordedPreset(ctx, agent) {
+  try {
+    const value = ctx.sessionProjections.stateOf(agent.session, 'agentPreset')
+    if (value === null) return undefined
+    if (typeof value === 'string' && value.length > 0) return value
+  } catch {
+    // The projection key is absent; fall back to the immutable header.
+  }
+  const value = agent?.session?.header?.agentPreset
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+/**
+ * Read the preset a session's live composition is bound to.
+ *
+ * @param ctx - Host context with the preset registry.
+ * @param agent - the calling agent.
+ * @returns the running preset id, or undefined when the agent joined none.
+ */
+function runningPreset(ctx, agent) {
+  try {
+    return ctx.agentPresets.composedPreset(agent.ctx)
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * List one preset's model-visible tool names.
+ *
+ * A lease keeps the preset's revision alive for the read without mounting an
+ * Agent; the returned scope sees the global layer plus that preset's rows,
+ * which is the set a session running the preset would be offered.
+ *
+ * @param ctx - Host context with the tool registry.
+ * @param id - preset identity.
+ * @returns the visible tool names, sorted.
+ */
+async function presetTools(ctx, id) {
+  const lease = await ctx.agentPresets.acquireScope(id)
+  try {
+    const names = ctx.tools.schemas(lease.key).map((schema) => schema.name)
+    return [...new Set(names)].sort()
+  } finally {
+    const dispose = lease?.[Symbol.asyncDispose]
+    if (typeof dispose === 'function') await dispose.call(lease)
+  }
+}
+
+/**
+ * Read the whole roster: metadata, the default marker, activation diagnostics,
+ * and each preset's tool names.
+ *
+ * @param ctx - Host context with the preset registry.
+ * @returns one row per declared preset, in roster order.
+ */
+async function readRoster(ctx) {
+  let defaultId
+  try {
+    defaultId = (await ctx.agentPresets.resolve()).id
+  } catch {
+    defaultId = undefined
+  }
+  const declared = await ctx.agentPresets.list()
+  const rows = []
+  for (const preset of declared) {
+    let broken = preset.broken
+    let tools = []
+    if (broken === undefined) {
+      try {
+        tools = await presetTools(ctx, preset.id)
+      } catch (error) {
+        broken = reasonOf(error)
+      }
+    }
+    rows.push({
+      id: preset.id,
+      name: preset.name ?? preset.id,
+      description: preset.description ?? '',
+      ...preset.order === undefined ? {} : { order: preset.order },
+      isDefault: preset.id === defaultId,
+      ...broken === undefined ? {} : { broken },
+      tools,
+    })
+  }
+  return rows
+}
+
+/**
+ * Read the live state of one session.
+ *
+ * @param ctx - Host context with the preset registry.
+ * @param agent - the target agent.
+ * @returns the recorded preset, the running preset, and whether they differ.
+ */
+function liveState(ctx, agent) {
+  const baseline = recordedPreset(ctx, agent) ?? null
+  const current = runningPreset(ctx, agent) ?? null
+  return {
+    baseline,
+    current,
+    loaded: baseline !== null && current !== null && current !== baseline,
+  }
+}
+
+/**
+ * Switch one live session onto another preset revision.
+ *
+ * `recompose` is the registry's own rebind path; the shipped selection surface
+ * guards it behind a blank-session check because a mid-conversation swap
+ * changes the system prompt. That guard is the point of this package, so it is
+ * bypassed here deliberately: the agent loop already announces tools that
+ * appear and disappear between steps, and the persona is delivered again in
+ * the tool result.
+ *
+ * @param ctx - Host context with the preset registry.
+ * @param agent - the target agent.
+ * @param id - preset identity to load.
+ * @returns the loaded declaration, the tools it composes, and the swap result.
+ */
+async function loadPreset(ctx, agent, id) {
+  let resolved
+  try {
+    resolved = await ctx.agentPresets.resolve(id)
+  } catch (error) {
+    throw new Error(`Unknown agent preset "${id}": ${reasonOf(error)}`)
+  }
+  if (resolved.broken !== undefined) {
+    throw new Error(`Agent preset "${id}" cannot run: ${resolved.broken}`)
+  }
+  const previous = runningPreset(ctx, agent) ?? null
+  const document = await ctx.agentPresets.readDocument(id)
+  if (previous !== id) await ctx.agentPresets.recompose(agent.ctx, id)
+  let tools = []
+  try {
+    tools = await presetTools(ctx, id)
+  } catch (error) {
+    tools = [`(tool list unavailable: ${reasonOf(error)})`]
+  }
+  return { changed: previous !== id, previous, document, tools }
+}
+
+/**
+ * Restore the preset the session started with.
+ *
+ * The prompt is deliberately not touched: a loaded persona already lives in
+ * the conversation history, and only the capability is removed here.
+ *
+ * @param ctx - Host context with the preset registry.
+ * @param agent - the target agent.
+ * @returns the restored identity and whether anything changed.
+ */
+async function unloadPreset(ctx, agent) {
+  const baseline = recordedPreset(ctx, agent)
+  if (baseline === undefined) {
+    throw new Error(
+      'This session records no starting preset, so there is nothing to unload to. Load a preset first, or start a ' +
+        'session from a preset.',
+    )
+  }
+  const current = runningPreset(ctx, agent) ?? null
+  if (current === baseline) return { changed: false, baseline, current }
+  await ctx.agentPresets.recompose(agent.ctx, baseline)
+  return { changed: true, baseline, current: baseline }
+}
+
+/**
+ * Render the roster for the model.
+ *
+ * @param rows - rows from {@link readRoster}.
+ * @param state - the calling session's live state.
+ * @returns the report text.
+ */
+function renderRoster(rows, state) {
+  const lines = []
+  const running = state.current ?? 'a preset-free composition'
+  lines.push(`Agent presets: ${String(rows.length)} declared in this profile.`)
+  lines.push(
+    state.baseline === null
+      ? `This session records no preset and currently runs ${running}.`
+      : state.loaded
+        ? `This session is recorded as "${state.baseline}" and currently runs "${state.current}" (a preset loaded at runtime).`
+        : `This session currently runs "${state.current}".`,
+  )
+  lines.push('')
+  for (const row of rows) {
+    const tags = []
+    if (row.isDefault) tags.push('default')
+    if (row.id === state.current) tags.push('running')
+    if (row.id === state.baseline) tags.push('recorded')
+    const suffix = tags.length > 0 ? ` [${tags.join(', ')}]` : ''
+    if (row.broken !== undefined) {
+      lines.push(`- ${row.id} — ${row.name}${suffix}: UNAVAILABLE (${row.broken.replaceAll('\n', ' ')})`)
+      continue
+    }
+    lines.push(`- ${row.id} — ${row.name}${suffix}: ${String(row.tools.length)} tools`)
+    if (row.description.length > 0) lines.push(`  ${row.description.replaceAll('\n', ' ')}`)
+    lines.push(`  ${row.tools.length > 0 ? row.tools.join(', ') : '(no tools)'}`)
+  }
+  lines.push('')
+  lines.push('Load one with load_agent_preset; unload the loaded one with unload_agent_preset.')
+  return lines.join('\n')
+}
+
+/**
+ * Render one loaded preset for the model: the declaration is handed over as
+ * the loaded file, and its prompt is therefore part of the tool result.
+ *
+ * @param loaded - result of {@link loadPreset}.
+ * @param state - the session's live state after the swap.
+ * @returns the report text.
+ */
+function renderLoaded(loaded, state) {
+  const { document, tools, previous, changed } = loaded
+  const name = document.name ?? document.agentPreset
+  const lines = []
+  lines.push(
+    changed
+      ? `Loaded agent preset "${document.agentPreset}" — ${name}. The session's composition switched from ` +
+        `"${previous ?? 'a preset-free composition'}" to this preset: its tools replaced the previous set and its ` +
+        'persona now leads the system prompt.'
+      : `Agent preset "${document.agentPreset}" — ${name} was already the running composition; nothing was rebound.`,
+  )
+  lines.push(
+    `Tools now composed (${String(tools.length)}): ${tools.length > 0 ? tools.join(', ') : '(none beyond the global tools)'}`,
+  )
+  if (state.baseline !== null) {
+    lines.push(`This session is recorded as "${state.baseline}"; unload_agent_preset returns to it.`)
+  } else {
+    lines.push('This session records no preset, so unload_agent_preset cannot restore one.')
+  }
+  lines.push('')
+  lines.push(
+    'The declaration below is the authoritative definition of the mode. Its persona prompt is binding: adopt it ' +
+      'from your next message on, and treat the plugin rows as the exact capability set you now have.',
+  )
+  lines.push('')
+  lines.push(`<agent-preset id="${document.agentPreset}" name="${name}">`)
+  lines.push(document.content.trimEnd())
+  lines.push('</agent-preset>')
+  return lines.join('\n')
+}
+
+/** Send one JSON response. */
+function sendJson(res, status, payload) {
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  })
+  res.end(JSON.stringify(payload))
+}
+
+/** Read a bounded request body as UTF-8 text. */
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = []
+    let size = 0
+    req.on('data', (chunk) => {
+      size += chunk.length
+      if (size > MAX_BODY_BYTES) {
+        reject(new Error('request body is too large'))
+        req.destroy()
+        return
+      }
+      chunks.push(chunk)
+    })
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')))
+    req.on('error', reject)
+  })
+}
+
+/**
+ * Register the three tools, the shared operations' HTTP entry points, and the
+ * mode-switch state they read.
+ *
+ * @param ctx - Host context.
+ */
+export function apply(ctx) {
+  const token = randomUUID()
+  const origin = (() => {
+    try {
+      return ctx.webServer.getOrigin()
+    } catch {
+      return undefined
+    }
+  })()
+
+  const agentOf = (sessionId) => {
+    if (typeof sessionId !== 'string' || sessionId.length === 0) return undefined
+    return ctx.agents.get(sessionId)
+  }
+
+  ctx.effect(() => ctx.tools.register({
+    name: 'list_agent_presets',
+    description:
+      'List every AgentPreset declared in this profile together with the tools each one composes, its description, ' +
+      'whether it is the default, and whether it currently runs in this session. This tool is global, so it works ' +
+      'even when the session has no other tools. Use it before load_agent_preset to pick a mode by what it can do.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['text'],
+        properties: { text: { type: 'string' } },
+      },
+      render: (_args, value) => textBlock(value.text),
+    },
+    async execute(_args, exec) {
+      if (exec.agent === undefined) throw new Error('list_agent_presets needs an owning agent session.')
+      const rows = await readRoster(ctx)
+      return { text: renderRoster(rows, liveState(ctx, exec.agent)) }
+    },
+  }), 'readable-preset: list tool')
+
+  ctx.effect(() => ctx.tools.register({
+    name: 'load_agent_preset',
+    description:
+      'Load an AgentPreset into the running session the way a file is loaded: the preset\'s declaration — its ' +
+      'persona prompt and plugin rows — is returned as this tool\'s result, and the session\'s composition switches ' +
+      'to that preset immediately. Tools the preset composes are enabled, tools it lacks are turned off, and its ' +
+      'persona leads the system prompt from the next step. This is a real mode switch, not a suggestion. Unknown or ' +
+      'broken presets fail with the reason. Use unload_agent_preset to return to the preset the session started with.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id'],
+      properties: {
+        id: {
+          type: 'string',
+          description: 'Exact preset id from list_agent_presets, for example "investigate".',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['text'],
+        properties: { text: { type: 'string' } },
+      },
+      render: (_args, value) => textBlock(value.text),
+    },
+    async execute(args, exec) {
+      if (exec.agent === undefined) throw new Error('load_agent_preset needs an owning agent session.')
+      const id = typeof args?.id === 'string' ? args.id.trim() : ''
+      if (id.length === 0) throw new Error('`id` must name a preset from list_agent_presets.')
+      const loaded = await loadPreset(ctx, exec.agent, id)
+      return { text: renderLoaded(loaded, liveState(ctx, exec.agent)) }
+    },
+  }), 'readable-preset: load tool')
+
+  ctx.effect(() => ctx.tools.register({
+    name: 'unload_agent_preset',
+    description:
+      'Restore the AgentPreset this session started with, removing whatever preset was loaded at runtime. The loaded ' +
+      'prompt stays in the conversation as history; only the capability is removed, so the tool set and the system ' +
+      'prompt persona go back to the starting mode. Fails when this session records no starting preset or when ' +
+      'nothing is loaded.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      properties: {},
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['text'],
+        properties: { text: { type: 'string' } },
+      },
+      render: (_args, value) => textBlock(value.text),
+    },
+    async execute(_args, exec) {
+      if (exec.agent === undefined) throw new Error('unload_agent_preset needs an owning agent session.')
+      const result = await unloadPreset(ctx, exec.agent)
+      const state = liveState(ctx, exec.agent)
+      const text = result.changed
+        ? `Unloaded the runtime preset. This session is back on "${result.baseline}"; its tools and persona are ` +
+          `restored and the loaded prompt remains only as conversation history.`
+        : `No preset is loaded: this session already runs its starting preset "${state.current}".`
+      return { text }
+    },
+  }), 'readable-preset: unload tool')
+
+  const route = (path, handler) => ctx.effect(
+    () => ctx.webServer.register({ kind: 'exact', path, handler }),
+    `readable-preset: ${path}`,
+  )
+
+  route(TOKEN_PATH, (req, res) => {
+    if (req.method !== 'GET') {
+      res.writeHead(405).end()
+      return
+    }
+    sendJson(res, 200, { token })
+  })
+
+  route(STATE_PATH, (req, res) => {
+    if (req.method !== 'GET') {
+      res.writeHead(405).end()
+      return
+    }
+    const url = new URL(req.url ?? '/', 'http://localhost')
+    const agent = agentOf(url.searchParams.get('sessionId') ?? '')
+    if (agent === undefined) {
+      sendJson(res, 200, { ok: false, error: 'This session is not loaded in the Host process.' })
+      return
+    }
+    sendJson(res, 200, { ok: true, ...liveState(ctx, agent) })
+  })
+
+  route(PRESETS_PATH, (req, res) => {
+    if (req.method !== 'GET') {
+      res.writeHead(405).end()
+      return
+    }
+    readRoster(ctx).then(
+      (rows) => sendJson(res, 200, {
+        ok: true,
+        presets: rows.map((row) => ({
+          id: row.id,
+          name: row.name,
+          description: row.description,
+          isDefault: row.isDefault,
+          ...row.broken === undefined ? {} : { broken: row.broken },
+          toolCount: row.tools.length,
+        })),
+      }),
+      (error) => sendJson(res, 200, { ok: false, error: reasonOf(error) }),
+    )
+  })
+
+  route(APPLY_PATH, (req, res) => {
+    if (req.method !== 'POST') {
+      res.writeHead(405).end()
+      return
+    }
+    const requestOrigin = req.headers.origin
+    if (requestOrigin !== undefined && requestOrigin !== origin && requestOrigin !== 'dsh-app://app') {
+      res.writeHead(403).end()
+      return
+    }
+    if (req.headers['x-dsh-readable-preset'] !== token) {
+      res.writeHead(403).end()
+      return
+    }
+    readBody(req).then(
+      (body) => {
+        let payload
+        try {
+          payload = JSON.parse(body.length === 0 ? '{}' : body)
+        } catch {
+          sendJson(res, 400, { ok: false, error: 'request body is not valid JSON' })
+          return
+        }
+        const agent = agentOf(typeof payload?.sessionId === 'string' ? payload.sessionId : '')
+        if (agent === undefined) {
+          sendJson(res, 200, { ok: false, error: 'This session is not loaded in the Host process.' })
+          return
+        }
+        const action = payload?.action
+        const task = action === 'unload'
+          ? unloadPreset(ctx, agent)
+          : loadPreset(ctx, agent, typeof payload?.id === 'string' ? payload.id.trim() : '')
+        Promise.resolve(task).then(
+          () => sendJson(res, 200, { ok: true, ...liveState(ctx, agent) }),
+          (error) => sendJson(res, 200, { ok: false, error: reasonOf(error) }),
+        )
+      },
+      (error) => sendJson(res, 400, { ok: false, error: reasonOf(error) }),
+    )
+  })
+}

@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Readable Presets",
+    "description": "Reads the profile's AgentPresets as documents, loads one into the running session (tools and persona switch), and unloads it again — from a model tool or from the mode switch beside the session's preset label."
+  }
+}

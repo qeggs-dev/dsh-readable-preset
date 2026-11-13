@@ -1,0 +1,3 @@
+- insert:
+    - id: readable-preset
+      name: '@local/dsh-readable-preset'
