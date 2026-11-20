@@ -13,7 +13,10 @@
  * - `load_agent_preset` rebinds the calling session to another preset
  *   generation (tools and persona swap at the next step) and returns that
  *   preset's declaration — persona prompt included — as the tool result, the
- *   way reading a file returns its text.
+ *   way reading a file returns its text. It also splices the preset's persona
+ *   prompt into the session as a user-role context message (`agent.inject`),
+ *   so the instruction arrives as context that survives pruning and replay
+ *   instead of only as tool output.
  * - `unload_agent_preset` rebinds the session to the preset it started with.
  *   The loaded prompt stays in the conversation; only the capability is
  *   removed.
@@ -35,7 +38,7 @@ import { randomUUID } from 'node:crypto'
 export const name = 'readable-preset'
 
 /** Host services this package needs. */
-export const inject = ['tools', 'agentPresets', 'agents', 'sessionProjections', 'webServer']
+export const inject = ['tools', 'agentPresets', 'agents', 'sessionProjections', 'systemPrompt', 'webServer']
 
 /** Token endpoint the Client reads before it may call the write endpoint. */
 const TOKEN_PATH = '/readable-preset/token'
@@ -48,6 +51,18 @@ const APPLY_PATH = '/readable-preset/apply'
 /** Upper bound on one request body; the payload is a session id and a mode. */
 const MAX_BODY_BYTES = 8192
 
+/** Source kind on the injected context message, so it reads as a plugin notice. */
+const NOTICE_KIND = 'readable-preset'
+/** The persona row this plugin reads its prompt from. */
+const PERSONA_PLUGIN = '@deepseek-ai/dsh-persona'
+/** Prompt section names the persona row registers (stable host contract). */
+const PERSONA_PREFIX_SECTION = 'deployment:persona-prefix'
+const PERSONA_SUFFIX_SECTION = 'deployment:persona-suffix'
+/** Safety net against a runaway persona being pasted into the context. */
+const MAX_PROMPT_CHARS = 60000
+/** Upper bound on the compliance `description` argument. */
+const MAX_DESCRIPTION_CHARS = 500
+
 /** One model-facing text block. */
 function textBlock(text) {
   return [{ type: 'text', text }]
@@ -57,6 +72,167 @@ function textBlock(text) {
 function reasonOf(error) {
   if (error instanceof Error) return error.message
   return String(error)
+}
+
+/**
+ * Build one identified user-role message for the session inbox.
+ *
+ * Equivalent to `createUserMessage` from `@deepseek-ai/dsh-llm`, which only
+ * stamps a fresh id and freezes the object; a bundle linked into the profile
+ * cannot import that package, so the shape is built here.
+ *
+ * @param {{ content: object[], source: object }} input - message body.
+ * @returns {object} the user message.
+ */
+function createUserMessage(input) {
+  return { id: randomUUID(), role: 'user', content: input.content, source: input.source }
+}
+
+/**
+ * Read the compliance description every model-facing tool in this profile must
+ * carry: why this call is being made.
+ *
+ * @param args - tool arguments.
+ * @returns the trimmed description.
+ * @throws when it is missing, empty, control-bearing, or too long.
+ */
+function requireDescription(args) {
+  const value = args?.description
+  if (typeof value !== 'string') {
+    throw new Error('`description` is required: one sentence saying why this call is made.')
+  }
+  const text = value.trim()
+  if (text.length === 0) throw new Error('`description` must not be empty.')
+  if (text.length > MAX_DESCRIPTION_CHARS) {
+    throw new Error(`\`description\` must be at most ${String(MAX_DESCRIPTION_CHARS)} characters.`)
+  }
+  if (/[\u0000-\u001f\u007f]/.test(text)) {
+    throw new Error('`description` must not contain control characters or line breaks.')
+  }
+  return text
+}
+
+/**
+ * Interpolate `{{variable}}` references the way the prompt renderer does, and
+ * leave an unknown reference untouched rather than failing the load.
+ *
+ * @param text - section text.
+ * @param variables - assembly variables.
+ * @returns the interpolated text.
+ */
+function interpolate(text, variables) {
+  return text.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (match, name) => {
+    const value = variables?.[name]
+    return typeof value === 'string' && value.length > 0 ? value : match
+  })
+}
+
+/**
+ * Whether a preset declares its own persona row.
+ *
+ * The deployment registers a global persona too, so a preset without one still
+ * assembles a persona section — carrying the host's text, which must not be
+ * injected as "this preset's prompt". The declaration's rows are the only way
+ * to tell the two apart.
+ *
+ * @param ctx - Host context with the preset registry.
+ * @param id - preset identity.
+ * @returns true when the preset mounts `dsh-persona` itself.
+ */
+async function presetDeclaresPersona(ctx, id) {
+  try {
+    const inventory = await ctx.agentPresets.compositionInventory()
+    const entry = inventory.find((row) => row.id === id)
+    return (entry?.rows ?? []).some((row) => row.moduleName === PERSONA_PLUGIN && row.enabled === true)
+  } catch {
+    return false
+  }
+}
+
+/**
+ * Read the persona prompt of the preset the agent now runs.
+ *
+ * Assembly is the host's own read path: after the rebind the agent's scope
+ * resolves the new preset's persona sections, which shadow the deployment
+ * ones by name. Reading through it avoids reparsing the declaration YAML and
+ * returns exactly the text the next system prompt will carry.
+ *
+ * @param ctx - Host context with the prompt registry.
+ * @param agent - the target agent.
+ * @returns the prefix and suffix texts, joined; empty when none is declared.
+ */
+async function readPresetPrompt(ctx, agent) {
+  const assembly = await ctx.systemPrompt.assemble({ agent, scope: agent })
+  const parts = []
+  for (const name of [PERSONA_PREFIX_SECTION, PERSONA_SUFFIX_SECTION]) {
+    const section = assembly.sections.find((entry) => entry.name === name)
+    if (section === undefined || typeof section.text !== 'string') continue
+    const text = interpolate(section.text, assembly.variables).trim()
+    if (text.length > 0) parts.push(text)
+  }
+  return parts.join('\n\n')
+}
+
+/**
+ * Render the context notice that carries the preset's prompt.
+ *
+ * @param document - the loaded declaration.
+ * @param prompt - the persona prompt text.
+ * @returns the notice text.
+ */
+function renderPromptNotice(document, prompt) {
+  const name = document.name ?? document.agentPreset
+  return [
+    `[${NOTICE_KIND}] Agent preset "${document.agentPreset}" (${name}) was loaded into this session, and its persona`,
+    'prompt is delivered here as context. Read it as the mode you now run: it is the authoritative framing of this',
+    'conversation from your next message on, and it supersedes the framing you had before the switch.',
+    '',
+    '<persona-prompt>',
+    prompt,
+    '</persona-prompt>',
+  ].join('\n')
+}
+
+/**
+ * Splice the loaded preset's persona prompt into the session as context.
+ *
+ * Delivery failure is reported, never thrown: the switch already happened and
+ * the declaration still reaches the model through the tool result.
+ *
+ * @param ctx - Host context with the prompt registry.
+ * @param agent - the target agent.
+ * @param document - the loaded declaration.
+ * @returns whether the notice reached the inbox, and why not when it did not.
+ */
+async function deliverPrompt(ctx, agent, document) {
+  if (!(await presetDeclaresPersona(ctx, document.agentPreset))) {
+    return { ok: false, reason: 'the preset declares no persona prompt of its own' }
+  }
+  let prompt
+  try {
+    prompt = await readPresetPrompt(ctx, agent)
+  } catch (error) {
+    return { ok: false, reason: `the prompt could not be read (${reasonOf(error)})` }
+  }
+  if (prompt.length === 0) {
+    return { ok: false, reason: 'the preset declares a persona row whose prompt is empty' }
+  }
+  const capped = prompt.length > MAX_PROMPT_CHARS
+    ? `${prompt.slice(0, MAX_PROMPT_CHARS)}\n…(prompt truncated at ${String(MAX_PROMPT_CHARS)} characters)`
+    : prompt
+  try {
+    agent.inject(createUserMessage({
+      content: textBlock(renderPromptNotice(document, capped)),
+      source: {
+        kind: NOTICE_KIND,
+        form: 'notice',
+        summary: `Agent preset "${document.agentPreset}" loaded`,
+      },
+    }))
+  } catch (error) {
+    return { ok: false, reason: `delivery to the session inbox failed (${reasonOf(error)})` }
+  }
+  return { ok: true, chars: capped.length }
 }
 
 /**
@@ -190,7 +366,8 @@ function liveState(ctx, agent) {
  * @param ctx - Host context with the preset registry.
  * @param agent - the target agent.
  * @param id - preset identity to load.
- * @returns the loaded declaration, the tools it composes, and the swap result.
+ * @returns the loaded declaration, the tools it composes, the swap result, and
+ *   whether the persona prompt reached the session as context.
  */
 async function loadPreset(ctx, agent, id) {
   let resolved
@@ -203,15 +380,19 @@ async function loadPreset(ctx, agent, id) {
     throw new Error(`Agent preset "${id}" cannot run: ${resolved.broken}`)
   }
   const previous = runningPreset(ctx, agent) ?? null
+  const changed = previous !== id
   const document = await ctx.agentPresets.readDocument(id)
-  if (previous !== id) await ctx.agentPresets.recompose(agent.ctx, id)
+  if (changed) await ctx.agentPresets.recompose(agent.ctx, id)
   let tools = []
   try {
     tools = await presetTools(ctx, id)
   } catch (error) {
     tools = [`(tool list unavailable: ${reasonOf(error)})`]
   }
-  return { changed: previous !== id, previous, document, tools }
+  const injection = changed
+    ? await deliverPrompt(ctx, agent, document)
+    : { ok: false, reason: 'the preset was already running, so nothing was injected' }
+  return { changed, previous, document, tools, injection }
 }
 
 /**
@@ -285,7 +466,7 @@ function renderRoster(rows, state) {
  * @returns the report text.
  */
 function renderLoaded(loaded, state) {
-  const { document, tools, previous, changed } = loaded
+  const { document, tools, previous, changed, injection } = loaded
   const name = document.name ?? document.agentPreset
   const lines = []
   lines.push(
@@ -297,6 +478,12 @@ function renderLoaded(loaded, state) {
   )
   lines.push(
     `Tools now composed (${String(tools.length)}): ${tools.length > 0 ? tools.join(', ') : '(none beyond the global tools)'}`,
+  )
+  lines.push(
+    injection.ok
+      ? `Its persona prompt (${String(injection.chars)} characters) was spliced into this session as a context ` +
+          'message and enters your context at the next step; that copy is the one to follow.'
+      : `No persona prompt was injected as context: ${injection.reason}. The declaration below still carries it.`,
   )
   if (state.baseline !== null) {
     lines.push(`This session is recorded as "${state.baseline}"; unload_agent_preset returns to it.`)
@@ -373,40 +560,11 @@ export function apply(ctx) {
     parameters: {
       type: 'object',
       additionalProperties: false,
-      properties: {},
-    },
-    output: {
-      schema: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['text'],
-        properties: { text: { type: 'string' } },
-      },
-      render: (_args, value) => textBlock(value.text),
-    },
-    async execute(_args, exec) {
-      if (exec.agent === undefined) throw new Error('list_agent_presets needs an owning agent session.')
-      const rows = await readRoster(ctx)
-      return { text: renderRoster(rows, liveState(ctx, exec.agent)) }
-    },
-  }), 'readable-preset: list tool')
-
-  ctx.effect(() => ctx.tools.register({
-    name: 'load_agent_preset',
-    description:
-      'Load an AgentPreset into the running session the way a file is loaded: the preset\'s declaration — its ' +
-      'persona prompt and plugin rows — is returned as this tool\'s result, and the session\'s composition switches ' +
-      'to that preset immediately. Tools the preset composes are enabled, tools it lacks are turned off, and its ' +
-      'persona leads the system prompt from the next step. This is a real mode switch, not a suggestion. Unknown or ' +
-      'broken presets fail with the reason. Use unload_agent_preset to return to the preset the session started with.',
-    parameters: {
-      type: 'object',
-      additionalProperties: false,
-      required: ['id'],
+      required: ['description'],
       properties: {
-        id: {
+        description: {
           type: 'string',
-          description: 'Exact preset id from list_agent_presets, for example "investigate".',
+          description: 'Why this listing is needed, in one sentence, for the compliance log (max 500 characters).',
         },
       },
     },
@@ -420,11 +578,53 @@ export function apply(ctx) {
       render: (_args, value) => textBlock(value.text),
     },
     async execute(args, exec) {
+      const purpose = requireDescription(args)
+      if (exec.agent === undefined) throw new Error('list_agent_presets needs an owning agent session.')
+      const rows = await readRoster(ctx)
+      return { text: `Purpose: ${purpose}\n\n${renderRoster(rows, liveState(ctx, exec.agent))}` }
+    },
+  }), 'readable-preset: list tool')
+
+  ctx.effect(() => ctx.tools.register({
+    name: 'load_agent_preset',
+    description:
+      'Load an AgentPreset into the running session the way a file is loaded: the preset\'s declaration — its ' +
+      'persona prompt and plugin rows — is returned as this tool\'s result, its persona prompt is also spliced into ' +
+      'this session as a context message, and the session\'s composition switches to that preset immediately. Tools ' +
+      'the preset composes are enabled, tools it lacks are turned off, and its persona leads the system prompt from ' +
+      'the next step. This is a real mode switch, not a suggestion. Unknown or broken presets fail with the reason. ' +
+      'Use unload_agent_preset to return to the preset the session started with.',
+    parameters: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['id', 'description'],
+      properties: {
+        id: {
+          type: 'string',
+          description: 'Exact preset id from list_agent_presets, for example "investigate".',
+        },
+        description: {
+          type: 'string',
+          description: 'Why this preset is being loaded, in one sentence, for the compliance log (max 500 characters).',
+        },
+      },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['text'],
+        properties: { text: { type: 'string' } },
+      },
+      render: (_args, value) => textBlock(value.text),
+    },
+    async execute(args, exec) {
+      const purpose = requireDescription(args)
       if (exec.agent === undefined) throw new Error('load_agent_preset needs an owning agent session.')
       const id = typeof args?.id === 'string' ? args.id.trim() : ''
       if (id.length === 0) throw new Error('`id` must name a preset from list_agent_presets.')
       const loaded = await loadPreset(ctx, exec.agent, id)
-      return { text: renderLoaded(loaded, liveState(ctx, exec.agent)) }
+      return { text: `Purpose: ${purpose}\n\n${renderLoaded(loaded, liveState(ctx, exec.agent))}` }
     },
   }), 'readable-preset: load tool')
 
@@ -438,7 +638,13 @@ export function apply(ctx) {
     parameters: {
       type: 'object',
       additionalProperties: false,
-      properties: {},
+      required: ['description'],
+      properties: {
+        description: {
+          type: 'string',
+          description: 'Why the preset is being unloaded, in one sentence, for the compliance log (max 500 characters).',
+        },
+      },
     },
     output: {
       schema: {
@@ -449,7 +655,8 @@ export function apply(ctx) {
       },
       render: (_args, value) => textBlock(value.text),
     },
-    async execute(_args, exec) {
+    async execute(args, exec) {
+      const purpose = requireDescription(args)
       if (exec.agent === undefined) throw new Error('unload_agent_preset needs an owning agent session.')
       const result = await unloadPreset(ctx, exec.agent)
       const state = liveState(ctx, exec.agent)
@@ -457,7 +664,7 @@ export function apply(ctx) {
         ? `Unloaded the runtime preset. This session is back on "${result.baseline}"; its tools and persona are ` +
           `restored and the loaded prompt remains only as conversation history.`
         : `No preset is loaded: this session already runs its starting preset "${state.current}".`
-      return { text }
+      return { text: `Purpose: ${purpose}\n\n${text}` }
     },
   }), 'readable-preset: unload tool')
 

@@ -12,10 +12,33 @@
 | 工具 | 作用 |
 |---|---|
 | `list_agent_presets` | 列出配置里所有 AgentPreset：id、名称、描述、是否默认、是否可激活，以及**每个预设会组装出的工具清单**。它是全局工具，所以在一个「没有任何其它工具」的组装里也能用——空会话可以靠它自举。 |
-| `load_agent_preset` | 像加载文件一样加载一个预设：把该预设的**声明全文（含 persona 提示词）作为工具结果交给模型**，同时把当前会话的组装切过去——目标预设有的工具打开、没有的工具关掉，persona 从下一步起接管系统提示词。 |
+| `load_agent_preset` | 像加载文件一样加载一个预设：把该预设的**声明全文（含 persona 提示词）作为工具结果交给模型**，把**提示词另作一条上下文注入**（见下节），同时把当前会话的组装切过去——目标预设有的工具打开、没有的工具关掉，persona 从下一步起接管系统提示词。 |
 | `unload_agent_preset` | 卸掉当前加载的预设，回到会话**记录中**的预设。**提示词不管**：已经进入对话历史的提示词留在历史里，这里只撤能力（工具与 persona 回到记录的模式）。 |
 
 模型侧文案一律英文（反馈文本让模型当指令读更可靠）；界面文案走 Client 字典（中/英）。
+
+每个工具都带一个**必填的 `description` 参数**（本工作区的合规规矩：说明这次调用是干什么的，≤500 字符、不允许换行），工具结果首行回显 `Purpose: …`。
+
+## 加载时把预设的提示词注入上下文
+
+`loadPreset` 在真正重绑组装之后，做三件事：
+
+1. 用 `compositionInventory()` 确认目标预设**自己声明了 `@deepseek-ai/dsh-persona` 行**——否则装配出来的 persona 段落是**部署级的全局 persona**，不能当成「这个预设的提示词」注入。
+2. 用 `systemPrompt.assemble({ agent, scope: agent })` 读该会话**重绑后**的提示词装配（`scope` 就是 agent——agent-loop 用 `createScope(loopCtx, this)` 把自己当 scope key），取 `deployment:persona-prefix` 与 `deployment:persona-suffix` 两段，按装配的 `variables` 插值掉 `{{model}}` 之类。
+3. 用 `agent.inject(...)` 投递一条 **user 角色**消息，`source: { kind: 'readable-preset', form: 'notice', summary }`，正文是：
+
+```
+[readable-preset] Agent preset "<id>" (<name>) was loaded into this session, and its persona
+prompt is delivered here as context. Read it as the mode you now run: …
+
+<persona-prompt>
+…prefix + suffix 全文…
+</persona-prompt>
+```
+
+为什么不用工具结果代替：`agent.inject` 落成会话日志里的 `agent/inbox/spliced`，**在下一个被接纳的 step 进入上下文**，replay / fork 能重建、工具结果被修剪也不影响它；模型对 user 角色上下文当指令读，比把提示词塞在工具输出里更稳。会话空闲时注入不唤醒它（`inject` 不带 wakeup），等下一次有人说话才进上下文。
+
+失败不抛：目标预设没有自己的 persona、提示词为空、装配读不出来、投递失败，都只在工具结果里写一行原因（声明全文仍在工具结果里）。提示词超过 60000 字符会截断并标注。
 
 ## 界面
 
@@ -47,7 +70,7 @@
 
 ```powershell
 # 安装（需要 Full access 或审批）
-plugin_manager install_bundle  target = D:\Projects\Deepseek_Harness_Workspace\dsh-readable-preset
+plugin_manager install_bundle  target = D:\Projects\Deepseek_Harness_Workspace\dsh_plugins\dsh-readable-preset
 ```
 
 行 id 为 `readable-preset`。卸载用 `plugin_manager remove_bundle`，目标包名 `@local/dsh-readable-preset`。
@@ -56,12 +79,14 @@ plugin_manager install_bundle  target = D:\Projects\Deepseek_Harness_Workspace\d
 
 只用 Host 已有服务，没有第三方依赖：
 
-- `tools`、`agentPresets`、`agents`、`webServer`（Host 半）
+- `tools`、`agentPresets`、`agents`、`sessionProjections`、`systemPrompt`、`webServer`（Host 半）
 - `slots`、`locale`（Client 半）
 
 ## 已知限制
 
 - 加载不跨进程存活（见上）。
+- 注入的是**目标预设自己声明的 persona**；没有 persona 行、或只靠部署级 persona 的预设不注入（否则会把宿主自己的模板当成模式的提示词）。
+- 注入发生在加载那一刻；之后再换预设会再注入一条，历史里的旧提示词不会被撤回（这是「加载」而非「改设定」）。
 - 工具清单与模型看到的一致，但预设声明里的 `disabled: !!js` 条件在 `tools.schemas` 里已经按运行时求值，文本工具清单里不再标注条件。
 - 标题栏空间有限：预设很多时 `+` 与图标仍只占两个 20px 方格，列表在浮层里滚动。
 - 名单请求最多等 15 秒：超时或失败时浮层里显示错误与「重试」，不会停在「加载中」。
