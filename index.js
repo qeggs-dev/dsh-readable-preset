@@ -24,16 +24,19 @@
  * The same three operations back the Client half's mode switch, through the
  * HTTP entry points below, so the button and the tools never disagree.
  *
- * Loadedness is derived, never stored. A load appends `agent-preset/selected`
- * — the host's own durable selection event — so the host's resume path mounts
- * the loaded preset again after a restart. The preset a session "started as"
- * is the last selection recorded before its first `turn/start`, which is what
- * unload restores.
+ * Loadedness is derived, never stored in the session log: a load is a runtime
+ * overlay on top of the preset the session records, and the main preset is
+ * never rewritten. The overlay itself is remembered in a small plugin-owned
+ * store under `$DSH_HOME/plugin-data` and re-applied on `agent/created`, so a
+ * restart resumes the loaded mode while the session's label keeps its own.
  *
  * @module @local/dsh-readable-preset
  */
 
 import { randomUUID } from 'node:crypto'
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { dirname, join } from 'node:path'
 
 /** Cordis plugin name. */
 export const name = 'readable-preset'
@@ -261,69 +264,76 @@ function recordedPreset(ctx, agent) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
-/** Per-Session memo of the starting preset; an answer is final once a turn exists. */
-const startPresetMemo = new WeakMap()
+/** Absolute path of the plugin's durable overlay store. */
+function overlayFile() {
+  const home = typeof process.env.DSH_HOME === 'string' && process.env.DSH_HOME.length > 0
+    ? process.env.DSH_HOME
+    : join(homedir(), '.dsh')
+  return join(home, 'plugin-data', 'dsh-readable-preset.json')
+}
 
-/**
- * Read the preset a session ran before this plugin ever loaded one.
- *
- * That is the last `agent-preset/selected` recorded before the conversation's
- * first `turn/start`: a selection made on the new-session screen belongs to
- * the start, while a runtime load always happens inside a later turn. With no
- * turn yet nothing has been unloaded from, so the current recorded preset is
- * the answer and the scan is repeated later instead of memoized.
- *
- * @param ctx - Host context with the projection registry.
- * @param agent - the calling agent.
- * @returns the starting preset id, or undefined for a preset-free session.
- */
-function startingPreset(ctx, agent) {
-  const session = agent?.session
-  if (session === undefined) return undefined
-  const memo = startPresetMemo.get(session)
-  if (memo !== undefined) return memo.value ?? undefined
-  let lastBefore = null
-  let started = false
+/** Session id → preset id overlays, loaded once and kept warm. */
+let overlays
+
+/** Read the overlay store, creating the in-memory map on first use. */
+function overlayStore() {
+  if (overlays !== undefined) return overlays
+  overlays = new Map()
   try {
-    for (const event of session.snapshotEvents()) {
-      if (event.type === 'turn/start') {
-        started = true
-        break
-      }
-      if (event.type === 'agent-preset/selected') {
-        const id = event.data?.agentPreset
-        if (typeof id === 'string' && id.length > 0) lastBefore = id
+    const parsed = JSON.parse(readFileSync(overlayFile(), 'utf8'))
+    const sessions = parsed?.sessions
+    if (sessions !== null && typeof sessions === 'object') {
+      for (const [sessionId, preset] of Object.entries(sessions)) {
+        if (typeof preset === 'string' && preset.length > 0) overlays.set(sessionId, preset)
       }
     }
   } catch {
-    return recordedPreset(ctx, agent)
+    // No store yet, or it is unreadable: start empty rather than fail a load.
   }
-  if (!started) return recordedPreset(ctx, agent)
-  const value = lastBefore ?? session.header.agentPreset ?? null
-  startPresetMemo.set(session, { value })
-  return value ?? undefined
+  return overlays
 }
 
-/**
- * Record one selection in the session log.
- *
- * This is the host's own durable form — the same event `select()` and the
- * session controller append — and the resume path mounts the projection's
- * preset. Writing it is what makes a runtime load survive a restart.
- *
- * @param ctx - Host context with the projection registry.
- * @param agent - the target agent.
- * @param id - preset identity now running.
- * @returns whether the log carries the selection, and why not when it does not.
- */
-function persistSelection(ctx, agent, id) {
+/** Write the overlay store atomically; a failure is reported, never thrown. */
+function saveOverlays() {
   try {
-    if (recordedPreset(ctx, agent) === id) return { ok: true, already: true }
-    agent.session.append('agent-preset/selected', { agentPreset: id })
+    const file = overlayFile()
+    mkdirSync(dirname(file), { recursive: true })
+    const temporary = `${file}.${String(process.pid)}.tmp`
+    const body = { version: 1, sessions: Object.fromEntries(overlayStore()) }
+    writeFileSync(temporary, `${JSON.stringify(body, null, 2)}\n`, 'utf8')
+    renameSync(temporary, file)
     return { ok: true }
   } catch (error) {
     return { ok: false, reason: reasonOf(error) }
   }
+}
+
+/**
+ * Remember that one session runs a preset as a runtime overlay.
+ *
+ * The session log is deliberately untouched: its `agentPreset` projection is
+ * the session's own preset, and a load must not rewrite it. This store is the
+ * plugin-owned cache that lets the overlay be re-applied when the session is
+ * created again, including after a restart.
+ *
+ * @param sessionId - session identity.
+ * @param preset - preset id the session should run as an overlay.
+ * @returns whether the store was written.
+ */
+function rememberOverlay(sessionId, preset) {
+  overlayStore().set(sessionId, preset)
+  return saveOverlays()
+}
+
+/**
+ * Forget one session's overlay.
+ *
+ * @param sessionId - session identity.
+ * @returns whether the store changed.
+ */
+function forgetOverlay(sessionId) {
+  if (!overlayStore().delete(sessionId)) return { ok: true, already: true }
+  return saveOverlays()
 }
 
 /**
@@ -332,7 +342,8 @@ function persistSelection(ctx, agent, id) {
  * @param ctx - Host context with the preset registry.
  * @param agent - the calling agent.
  * @returns the running preset id, or undefined when the agent joined none.
- */function runningPreset(ctx, agent) {
+ */
+function runningPreset(ctx, agent) {
   try {
     return ctx.agentPresets.composedPreset(agent.ctx)
   } catch {
@@ -409,7 +420,7 @@ async function readRoster(ctx) {
  * @returns the starting preset, the running preset, and whether they differ.
  */
 function liveState(ctx, agent) {
-  const baseline = startingPreset(ctx, agent) ?? null
+  const baseline = recordedPreset(ctx, agent) ?? null
   const current = runningPreset(ctx, agent) ?? null
   return {
     baseline,
@@ -449,9 +460,7 @@ async function loadPreset(ctx, agent, id) {
   const changed = previous !== id
   const document = await ctx.agentPresets.readDocument(id)
   if (changed) await ctx.agentPresets.recompose(agent.ctx, id)
-  const persisted = changed
-    ? persistSelection(ctx, agent, id)
-    : { ok: true, already: true }
+  const remembered = changed ? rememberOverlay(agent.id, id) : { ok: true, already: true }
   let tools = []
   try {
     tools = await presetTools(ctx, id)
@@ -461,24 +470,23 @@ async function loadPreset(ctx, agent, id) {
   const injection = changed
     ? await deliverPrompt(ctx, agent, document)
     : { ok: false, reason: 'the preset was already running, so nothing was injected' }
-  return { changed, previous, document, tools, injection, persisted }
+  return { changed, previous, document, tools, injection, remembered }
 }
 
 /**
- * Restore the preset the session ran before a runtime load.
+ * Restore the preset the session records as its own.
  *
  * The prompt is deliberately not touched: a loaded persona already lives in
  * the conversation history, and only the capability is removed here. The
- * restored selection is written to the session log too, so the return also
- * survives a restart.
+ * overlay record is dropped, so a restart will not re-apply the load.
  *
  * @param ctx - Host context with the preset registry.
  * @param agent - the target agent.
  * @returns the restored identity, whether anything changed, and whether the
- *   selection was recorded.
+ *   overlay record was dropped.
  */
 async function unloadPreset(ctx, agent) {
-  const baseline = startingPreset(ctx, agent)
+  const baseline = recordedPreset(ctx, agent)
   if (baseline === undefined) {
     throw new Error(
       'This session records no starting preset, so there is nothing to unload to. Load a preset first, or start a ' +
@@ -486,10 +494,12 @@ async function unloadPreset(ctx, agent) {
     )
   }
   const current = runningPreset(ctx, agent) ?? null
-  if (current === baseline) return { changed: false, baseline, current, persisted: { ok: true, already: true } }
+  if (current === baseline) {
+    return { changed: false, baseline, current, forgotten: forgetOverlay(agent.id) }
+  }
   await ctx.agentPresets.recompose(agent.ctx, baseline)
-  const persisted = persistSelection(ctx, agent, baseline)
-  return { changed: true, baseline, current: baseline, persisted }
+  const forgotten = forgetOverlay(agent.id)
+  return { changed: true, baseline, current: baseline, forgotten }
 }
 
 /**
@@ -539,7 +549,7 @@ function renderRoster(rows, state) {
  * @returns the report text.
  */
 function renderLoaded(loaded, state) {
-  const { document, tools, previous, changed, injection, persisted } = loaded
+  const { document, tools, previous, changed, injection, remembered } = loaded
   const name = document.name ?? document.agentPreset
   const lines = []
   lines.push(
@@ -559,9 +569,11 @@ function renderLoaded(loaded, state) {
       : `No persona prompt was injected as context: ${injection.reason}. The declaration below still carries it.`,
   )
   lines.push(
-    persisted.ok
-      ? 'The selection is recorded in this session log, so a restart resumes this preset.'
-      : `The switch is live but was not recorded (${persisted.reason}); a restart returns to the previous preset.`,
+    remembered.ok
+      ? 'The load is remembered by this plugin and re-applied when the session is created again, so a restart keeps ' +
+          'this mode. The session\'s own preset is untouched: this is an overlay, and the session label still reports ' +
+          'the preset the session records.'
+      : `The load is live but could not be remembered (${remembered.reason}); a restart returns to the session preset.`,
   )
   if (state.baseline !== null) {
     lines.push(`This session started as "${state.baseline}"; unload_agent_preset returns to it.`)
@@ -629,6 +641,28 @@ export function apply(ctx) {
     return ctx.agents.get(sessionId)
   }
 
+  // Re-apply a remembered overlay when a session is created again — a resume
+  // after a restart included. `agent/created` is serial and awaited before
+  // creation resolves, so the overlay is in place before the first step.
+  ctx.effect(() => ctx.on('agent/created', async ({ agent }) => {
+    try {
+      const wanted = overlayStore().get(agent.id)
+      if (wanted === undefined) return
+      if (recordedPreset(ctx, agent) === wanted) {
+        forgetOverlay(agent.id)
+        return
+      }
+      await ctx.agentPresets.recompose(agent.ctx, wanted)
+    } catch (error) {
+      try {
+        forgetOverlay(agent.id)
+      } catch {
+        // Best effort: the failing recompose is the reported problem.
+      }
+      ctx.logger?.warn?.(`readable-preset: could not re-apply the overlay for "${agent.id}": ${reasonOf(error)}`)
+    }
+  }), 'readable-preset: re-apply overlay')
+
   ctx.effect(() => ctx.tools.register({
     name: 'list_agent_presets',
     description:
@@ -670,9 +704,10 @@ export function apply(ctx) {
       'persona prompt and plugin rows — is returned as this tool\'s result, its persona prompt is also spliced into ' +
       'this session as a context message, and the session\'s composition switches to that preset immediately. Tools ' +
       'the preset composes are enabled, tools it lacks are turned off, and its persona leads the system prompt from ' +
-      'the next step. The selection is recorded in the session log, so a restart resumes this preset. This is a real ' +
-      'mode switch, not a suggestion. Unknown or broken presets fail with the reason. ' +
-      'Use unload_agent_preset to return to the preset the session started with.',
+      'the next step. The load is a runtime overlay: the session\'s own preset is not rewritten, and this plugin ' +
+      're-applies the load when the session is created again, so a restart keeps this mode. This is a real mode ' +
+      'switch, not a suggestion. Unknown or broken presets fail with the reason. ' +
+      'Use unload_agent_preset to return to the preset the session records.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -710,10 +745,10 @@ export function apply(ctx) {
   ctx.effect(() => ctx.tools.register({
     name: 'unload_agent_preset',
     description:
-      'Restore the AgentPreset this session started with, removing whatever preset was loaded at runtime. The loaded ' +
+      'Restore the preset this session records as its own, removing whatever preset was loaded at runtime. The loaded ' +
       'prompt stays in the conversation as history; only the capability is removed, so the tool set and the system ' +
-      'prompt persona go back to the starting mode. Fails when this session records no starting preset or when ' +
-      'nothing is loaded.',
+      'prompt persona go back to the recorded mode, and the overlay record is dropped so a restart will not re-apply ' +
+      'the load. Fails when this session records no preset or when nothing is loaded.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -743,9 +778,9 @@ export function apply(ctx) {
         ? `Unloaded the runtime preset. This session is back on "${result.baseline}"; its tools and persona are ` +
           `restored and the loaded prompt remains only as conversation history.`
         : `No preset is loaded: this session already runs its starting preset "${state.current}".`
-      const recorded = result.persisted.ok
-        ? ' The restored selection is recorded in the session log, so it survives a restart too.'
-        : ` The restore is live but could not be recorded (${result.persisted.reason}); a restart resumes the previous preset.`
+      const recorded = result.forgotten.ok
+        ? ' The overlay record is dropped, so a restart will not re-apply the load.'
+        : ` The overlay record could not be dropped (${result.forgotten.reason}); a restart may re-apply the load.`
       return { text: `Purpose: ${purpose}\n\n${text}${recorded}` }
     },
   }), 'readable-preset: unload tool')
