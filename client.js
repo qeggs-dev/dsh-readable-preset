@@ -60,6 +60,8 @@ window.__ModuleLoader__.load({
     const MENU_MAX_HEIGHT = 420
     /** No Host read may hang the panel: past this it fails with a retry. */
     const REQUEST_TIMEOUT_MS = 15000
+    /** Clicks within this window collapse into one change (the last one wins). */
+    const CLICK_COALESCE_MS = 120
 
     /** Plugin-scoped stylesheet; replaced with the real rules below. */
     const PANEL_CSS = `
@@ -560,24 +562,60 @@ window.__ModuleLoader__.load({
         if (roster.status !== 'ready' || Date.now() - roster.at > ROSTER_TTL_MS) void refreshRoster()
       }
 
-      const run = (action, id) => {
-        if (busy) return
-        setBusy(true)
-        setFailure(null)
-        applyMode(sessionId, action, id).then(
-          (payload) => {
-            setLive({
-              status: 'ready',
-              baseline: typeof payload.baseline === 'string' ? payload.baseline : null,
-              current: typeof payload.current === 'string' ? payload.current : null,
-              loaded: payload.loaded === true,
-              error: null,
-            })
-            hide()
-          },
-          (error) => setFailure(error instanceof Error ? error.message : String(error)),
-        ).finally(() => setBusy(false))
+      // Rapid changes coalesce to the newest one. A click made while a change is
+      // in flight replaces whatever was pending, and clicks within one frame of
+      // each other collapse into a single request, so the session ends on the
+      // last mode picked instead of replaying every intermediate one.
+      const pendingRef = React.useRef(null)
+      const drainingRef = React.useRef(false)
+      const timerRef = React.useRef(null)
+
+      const applyOne = async (next) => {
+        try {
+          const payload = await applyMode(sessionId, next.action, next.id)
+          setLive({
+            status: 'ready',
+            baseline: typeof payload.baseline === 'string' ? payload.baseline : null,
+            current: typeof payload.current === 'string' ? payload.current : null,
+            loaded: payload.loaded === true,
+            error: null,
+          })
+        } catch (error) {
+          setFailure(error instanceof Error ? error.message : String(error))
+        }
       }
+
+      const drain = async () => {
+        if (drainingRef.current) return
+        drainingRef.current = true
+        setBusy(true)
+        try {
+          while (pendingRef.current !== null) {
+            const next = pendingRef.current
+            pendingRef.current = null
+            await applyOne(next)
+          }
+        } finally {
+          drainingRef.current = false
+          setBusy(false)
+          hide()
+        }
+      }
+
+      /** Remember the newest change and send it once the click burst settles. */
+      const run = (action, id) => {
+        setFailure(null)
+        pendingRef.current = { action, id }
+        if (timerRef.current !== null) clearTimeout(timerRef.current)
+        timerRef.current = window.setTimeout(() => {
+          timerRef.current = null
+          void drain()
+        }, CLICK_COALESCE_MS)
+      }
+
+      React.useEffect(() => () => {
+        if (timerRef.current !== null) clearTimeout(timerRef.current)
+      }, [])
 
       const onPanelKeyDown = (event) => {
         if (rows.length === 0) return
@@ -619,7 +657,6 @@ window.__ModuleLoader__.load({
             style: tintVars(tintOf(current)),
             title: t('clickToUnload', { name: loadedName }),
             'aria-label': t('clickToUnload', { name: loadedName }),
-            disabled: busy,
             onClick: () => run('unload'),
           },
           h('span', { className: 'drp-chip-glyph' }, glyphOf(loadedName, current)),
@@ -644,7 +681,7 @@ window.__ModuleLoader__.load({
             'data-active': active ? 'true' : 'false',
             className: 'drp-item',
             style: tintVars(tintOf(row.id)),
-            disabled: busy || broken,
+            disabled: broken,
             title: row.description.length > 0 ? row.description : row.name,
             ref: (node) => { itemRefs.current[index] = node },
             onClick: () => run('load', row.id),
@@ -716,7 +753,7 @@ window.__ModuleLoader__.load({
             live.loaded
               ? h(
                 'button',
-                { type: 'button', className: 'drp-unload', title: t('unloadTitle'), disabled: busy, onClick: () => run('unload') },
+                { type: 'button', className: 'drp-unload', title: t('unloadTitle'), onClick: () => run('unload') },
                 t('unload'),
               )
               : null,

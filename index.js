@@ -336,6 +336,33 @@ function forgetOverlay(sessionId) {
   return saveOverlays()
 }
 
+/** One composition change runs at a time per session; later requests wait. */
+const applyChains = new Map()
+
+/**
+ * Queue one composition change behind the session's previous one.
+ *
+ * Two concurrent requests would interleave inside the registry's asynchronous
+ * rebind and the overlay write, and one of them would be lost. Serializing them
+ * keeps the final state deterministic (the last request that ran wins); the
+ * caller still receives its own result or failure.
+ *
+ * @param sessionId - the session whose composition changes.
+ * @param task - the change to run once earlier changes settled.
+ * @returns that change's own result.
+ */
+function serializeApply(sessionId, task) {
+  const previous = applyChains.get(sessionId) ?? Promise.resolve()
+  const settled = previous.then(() => undefined, () => undefined)
+  const run = settled.then(task)
+  const tail = run.then(() => undefined, () => undefined)
+  applyChains.set(sessionId, tail)
+  void tail.then(() => {
+    if (applyChains.get(sessionId) === tail) applyChains.delete(sessionId)
+  })
+  return run
+}
+
 /**
  * Read the preset a session's live composition is bound to.
  *
@@ -737,7 +764,7 @@ export function apply(ctx) {
       if (exec.agent === undefined) throw new Error('load_agent_preset needs an owning agent session.')
       const id = typeof args?.id === 'string' ? args.id.trim() : ''
       if (id.length === 0) throw new Error('`id` must name a preset from list_agent_presets.')
-      const loaded = await loadPreset(ctx, exec.agent, id)
+      const loaded = await serializeApply(exec.agent.id, () => loadPreset(ctx, exec.agent, id))
       return { text: `Purpose: ${purpose}\n\n${renderLoaded(loaded, liveState(ctx, exec.agent))}` }
     },
   }), 'readable-preset: load tool')
@@ -772,7 +799,7 @@ export function apply(ctx) {
     async execute(args, exec) {
       const purpose = requireDescription(args)
       if (exec.agent === undefined) throw new Error('unload_agent_preset needs an owning agent session.')
-      const result = await unloadPreset(ctx, exec.agent)
+      const result = await serializeApply(exec.agent.id, () => unloadPreset(ctx, exec.agent))
       const state = liveState(ctx, exec.agent)
       const text = result.changed
         ? `Unloaded the runtime preset. This session is back on "${result.baseline}"; its tools and persona are ` +
@@ -862,9 +889,9 @@ export function apply(ctx) {
           return
         }
         const action = payload?.action
-        const task = action === 'unload'
+        const task = serializeApply(agent.id, () => (action === 'unload'
           ? unloadPreset(ctx, agent)
-          : loadPreset(ctx, agent, typeof payload?.id === 'string' ? payload.id.trim() : '')
+          : loadPreset(ctx, agent, typeof payload?.id === 'string' ? payload.id.trim() : '')))
         Promise.resolve(task).then(
           () => sendJson(res, 200, { ok: true, ...liveState(ctx, agent) }),
           (error) => sendJson(res, 200, { ok: false, error: reasonOf(error) }),
