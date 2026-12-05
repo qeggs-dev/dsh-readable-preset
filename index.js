@@ -24,10 +24,11 @@
  * The same three operations back the Client half's mode switch, through the
  * HTTP entry points below, so the button and the tools never disagree.
  *
- * Loadedness is derived, never stored: a session is "loaded" when its live
- * composition differs from the preset recorded in its immutable header. A
- * restart resolves the header preset again, so a load does not outlive the
- * process and the session log stays untouched.
+ * Loadedness is derived, never stored. A load appends `agent-preset/selected`
+ * — the host's own durable selection event — so the host's resume path mounts
+ * the loaded preset again after a restart. The preset a session "started as"
+ * is the last selection recorded before its first `turn/start`, which is what
+ * unload restores.
  *
  * @module @local/dsh-readable-preset
  */
@@ -260,14 +261,78 @@ function recordedPreset(ctx, agent) {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+/** Per-Session memo of the starting preset; an answer is final once a turn exists. */
+const startPresetMemo = new WeakMap()
+
+/**
+ * Read the preset a session ran before this plugin ever loaded one.
+ *
+ * That is the last `agent-preset/selected` recorded before the conversation's
+ * first `turn/start`: a selection made on the new-session screen belongs to
+ * the start, while a runtime load always happens inside a later turn. With no
+ * turn yet nothing has been unloaded from, so the current recorded preset is
+ * the answer and the scan is repeated later instead of memoized.
+ *
+ * @param ctx - Host context with the projection registry.
+ * @param agent - the calling agent.
+ * @returns the starting preset id, or undefined for a preset-free session.
+ */
+function startingPreset(ctx, agent) {
+  const session = agent?.session
+  if (session === undefined) return undefined
+  const memo = startPresetMemo.get(session)
+  if (memo !== undefined) return memo.value ?? undefined
+  let lastBefore = null
+  let started = false
+  try {
+    for (const event of session.snapshotEvents()) {
+      if (event.type === 'turn/start') {
+        started = true
+        break
+      }
+      if (event.type === 'agent-preset/selected') {
+        const id = event.data?.agentPreset
+        if (typeof id === 'string' && id.length > 0) lastBefore = id
+      }
+    }
+  } catch {
+    return recordedPreset(ctx, agent)
+  }
+  if (!started) return recordedPreset(ctx, agent)
+  const value = lastBefore ?? session.header.agentPreset ?? null
+  startPresetMemo.set(session, { value })
+  return value ?? undefined
+}
+
+/**
+ * Record one selection in the session log.
+ *
+ * This is the host's own durable form — the same event `select()` and the
+ * session controller append — and the resume path mounts the projection's
+ * preset. Writing it is what makes a runtime load survive a restart.
+ *
+ * @param ctx - Host context with the projection registry.
+ * @param agent - the target agent.
+ * @param id - preset identity now running.
+ * @returns whether the log carries the selection, and why not when it does not.
+ */
+function persistSelection(ctx, agent, id) {
+  try {
+    if (recordedPreset(ctx, agent) === id) return { ok: true, already: true }
+    agent.session.append('agent-preset/selected', { agentPreset: id })
+    return { ok: true }
+  } catch (error) {
+    return { ok: false, reason: reasonOf(error) }
+  }
+}
+
 /**
  * Read the preset a session's live composition is bound to.
  *
  * @param ctx - Host context with the preset registry.
  * @param agent - the calling agent.
  * @returns the running preset id, or undefined when the agent joined none.
- */
-function runningPreset(ctx, agent) {
+ */function runningPreset(ctx, agent) {
   try {
     return ctx.agentPresets.composedPreset(agent.ctx)
   } catch {
@@ -341,10 +406,10 @@ async function readRoster(ctx) {
  *
  * @param ctx - Host context with the preset registry.
  * @param agent - the target agent.
- * @returns the recorded preset, the running preset, and whether they differ.
+ * @returns the starting preset, the running preset, and whether they differ.
  */
 function liveState(ctx, agent) {
-  const baseline = recordedPreset(ctx, agent) ?? null
+  const baseline = startingPreset(ctx, agent) ?? null
   const current = runningPreset(ctx, agent) ?? null
   return {
     baseline,
@@ -366,8 +431,9 @@ function liveState(ctx, agent) {
  * @param ctx - Host context with the preset registry.
  * @param agent - the target agent.
  * @param id - preset identity to load.
- * @returns the loaded declaration, the tools it composes, the swap result, and
- *   whether the persona prompt reached the session as context.
+ * @returns the loaded declaration, the tools it composes, the swap result,
+ *   whether the selection was recorded, and whether the persona prompt reached
+ *   the session as context.
  */
 async function loadPreset(ctx, agent, id) {
   let resolved
@@ -383,6 +449,9 @@ async function loadPreset(ctx, agent, id) {
   const changed = previous !== id
   const document = await ctx.agentPresets.readDocument(id)
   if (changed) await ctx.agentPresets.recompose(agent.ctx, id)
+  const persisted = changed
+    ? persistSelection(ctx, agent, id)
+    : { ok: true, already: true }
   let tools = []
   try {
     tools = await presetTools(ctx, id)
@@ -392,21 +461,24 @@ async function loadPreset(ctx, agent, id) {
   const injection = changed
     ? await deliverPrompt(ctx, agent, document)
     : { ok: false, reason: 'the preset was already running, so nothing was injected' }
-  return { changed, previous, document, tools, injection }
+  return { changed, previous, document, tools, injection, persisted }
 }
 
 /**
- * Restore the preset the session started with.
+ * Restore the preset the session ran before a runtime load.
  *
  * The prompt is deliberately not touched: a loaded persona already lives in
- * the conversation history, and only the capability is removed here.
+ * the conversation history, and only the capability is removed here. The
+ * restored selection is written to the session log too, so the return also
+ * survives a restart.
  *
  * @param ctx - Host context with the preset registry.
  * @param agent - the target agent.
- * @returns the restored identity and whether anything changed.
+ * @returns the restored identity, whether anything changed, and whether the
+ *   selection was recorded.
  */
 async function unloadPreset(ctx, agent) {
-  const baseline = recordedPreset(ctx, agent)
+  const baseline = startingPreset(ctx, agent)
   if (baseline === undefined) {
     throw new Error(
       'This session records no starting preset, so there is nothing to unload to. Load a preset first, or start a ' +
@@ -414,9 +486,10 @@ async function unloadPreset(ctx, agent) {
     )
   }
   const current = runningPreset(ctx, agent) ?? null
-  if (current === baseline) return { changed: false, baseline, current }
+  if (current === baseline) return { changed: false, baseline, current, persisted: { ok: true, already: true } }
   await ctx.agentPresets.recompose(agent.ctx, baseline)
-  return { changed: true, baseline, current: baseline }
+  const persisted = persistSelection(ctx, agent, baseline)
+  return { changed: true, baseline, current: baseline, persisted }
 }
 
 /**
@@ -432,9 +505,9 @@ function renderRoster(rows, state) {
   lines.push(`Agent presets: ${String(rows.length)} declared in this profile.`)
   lines.push(
     state.baseline === null
-      ? `This session records no preset and currently runs ${running}.`
+      ? `This session started without a recorded preset and currently runs ${running}.`
       : state.loaded
-        ? `This session is recorded as "${state.baseline}" and currently runs "${state.current}" (a preset loaded at runtime).`
+        ? `This session started as "${state.baseline}" and currently runs "${state.current}" (a preset loaded at runtime).`
         : `This session currently runs "${state.current}".`,
   )
   lines.push('')
@@ -442,7 +515,7 @@ function renderRoster(rows, state) {
     const tags = []
     if (row.isDefault) tags.push('default')
     if (row.id === state.current) tags.push('running')
-    if (row.id === state.baseline) tags.push('recorded')
+    if (row.id === state.baseline) tags.push('started as')
     const suffix = tags.length > 0 ? ` [${tags.join(', ')}]` : ''
     if (row.broken !== undefined) {
       lines.push(`- ${row.id} — ${row.name}${suffix}: UNAVAILABLE (${row.broken.replaceAll('\n', ' ')})`)
@@ -466,7 +539,7 @@ function renderRoster(rows, state) {
  * @returns the report text.
  */
 function renderLoaded(loaded, state) {
-  const { document, tools, previous, changed, injection } = loaded
+  const { document, tools, previous, changed, injection, persisted } = loaded
   const name = document.name ?? document.agentPreset
   const lines = []
   lines.push(
@@ -485,10 +558,15 @@ function renderLoaded(loaded, state) {
           'message and enters your context at the next step; that copy is the one to follow.'
       : `No persona prompt was injected as context: ${injection.reason}. The declaration below still carries it.`,
   )
+  lines.push(
+    persisted.ok
+      ? 'The selection is recorded in this session log, so a restart resumes this preset.'
+      : `The switch is live but was not recorded (${persisted.reason}); a restart returns to the previous preset.`,
+  )
   if (state.baseline !== null) {
-    lines.push(`This session is recorded as "${state.baseline}"; unload_agent_preset returns to it.`)
+    lines.push(`This session started as "${state.baseline}"; unload_agent_preset returns to it.`)
   } else {
-    lines.push('This session records no preset, so unload_agent_preset cannot restore one.')
+    lines.push('This session started without a recorded preset, so unload_agent_preset cannot restore one.')
   }
   lines.push('')
   lines.push(
@@ -592,7 +670,8 @@ export function apply(ctx) {
       'persona prompt and plugin rows — is returned as this tool\'s result, its persona prompt is also spliced into ' +
       'this session as a context message, and the session\'s composition switches to that preset immediately. Tools ' +
       'the preset composes are enabled, tools it lacks are turned off, and its persona leads the system prompt from ' +
-      'the next step. This is a real mode switch, not a suggestion. Unknown or broken presets fail with the reason. ' +
+      'the next step. The selection is recorded in the session log, so a restart resumes this preset. This is a real ' +
+      'mode switch, not a suggestion. Unknown or broken presets fail with the reason. ' +
       'Use unload_agent_preset to return to the preset the session started with.',
     parameters: {
       type: 'object',
@@ -664,7 +743,10 @@ export function apply(ctx) {
         ? `Unloaded the runtime preset. This session is back on "${result.baseline}"; its tools and persona are ` +
           `restored and the loaded prompt remains only as conversation history.`
         : `No preset is loaded: this session already runs its starting preset "${state.current}".`
-      return { text: `Purpose: ${purpose}\n\n${text}` }
+      const recorded = result.persisted.ok
+        ? ' The restored selection is recorded in the session log, so it survives a restart too.'
+        : ` The restore is live but could not be recorded (${result.persisted.reason}); a restart resumes the previous preset.`
+      return { text: `Purpose: ${purpose}\n\n${text}${recorded}` }
     },
   }), 'readable-preset: unload tool')
 
