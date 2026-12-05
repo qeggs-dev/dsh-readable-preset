@@ -2,14 +2,18 @@
  * `@local/dsh-readable-preset` — Client half.
  *
  * One compact mode switch beside the session header's preset label: a `+`
- * button opens the roster, and the preset loaded at runtime shows as an icon
- * to its right. Selecting a preset and pressing the icon call the same Host
- * operations the model's tools call, so both paths agree.
+ * button opens the roster, and the preset loaded at runtime shows as a tinted
+ * pill to its right. Selecting a preset and pressing the pill call the same
+ * Host operations the model's tools call, so both paths agree.
  *
- * The header label keeps reporting the preset the session started with; this
+ * The header label keeps reporting the preset the session records; this
  * control reports the composition the session is running now. Loadedness is
  * polled cheaply because a load can also come from the model's tool, and the
  * Host owns the only truth.
+ *
+ * The panel is portalled out of the clipped title cluster and styled with a
+ * plugin-scoped stylesheet (hover, focus, entry animation), so it looks like a
+ * shipped menu rather than a stack of inline styles.
  */
 
 window.__ModuleLoader__.load({
@@ -50,32 +54,171 @@ window.__ModuleLoader__.load({
     const STATE_INTERVAL_MS = 5000
     /** How long a roster read is reused before opening the menu refreshes it. */
     const ROSTER_TTL_MS = 30000
-    /** Menu width, shared by the anchor math and the panel. */
-    const MENU_WIDTH = 320
-    /** Tallest the panel may grow before it scrolls. */
-    const MENU_MAX_HEIGHT = 380
+    /** Panel width, shared by the anchor math and the panel. */
+    const MENU_WIDTH = 360
+    /** Tallest the panel may grow before the list scrolls. */
+    const MENU_MAX_HEIGHT = 420
     /** No Host read may hang the panel: past this it fails with a retry. */
     const REQUEST_TIMEOUT_MS = 15000
 
-    /** A request signal that fails instead of hanging. */
-    function requestSignal() {
-      try {
-        return typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : undefined
-      } catch {
-        return undefined
+    /** Plugin-scoped stylesheet; replaced with the real rules below. */
+    const PANEL_CSS = `
+      .drp-root { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+
+      .drp-add {
+        display: inline-flex; align-items: center; justify-content: center;
+        width: 22px; height: 22px; padding: 0; border: 0; border-radius: 7px;
+        background: var(--dsw-alias-fill-tsp-secondary, rgba(127, 127, 127, 0.10));
+        color: var(--dsw-alias-label-tertiary);
+        cursor: pointer; font: inherit; flex: none;
+        transition: background 140ms ease, color 140ms ease, transform 140ms ease, box-shadow 140ms ease;
       }
-    }
+      .drp-add:hover {
+        background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.16));
+        color: var(--dsw-alias-label-secondary);
+      }
+      .drp-add:active { transform: scale(0.94); }
+      .drp-add[data-open="true"] {
+        background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.16));
+        color: var(--dsw-alias-label-primary);
+        box-shadow: inset 0 0 0 1px var(--dsw-alias-border-l1, rgba(127, 127, 127, 0.28));
+      }
+      .drp-add:focus-visible {
+        outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4d7cff));
+        outline-offset: 1px;
+      }
+
+      .drp-chip {
+        display: inline-flex; align-items: center; gap: 6px;
+        height: 22px; max-width: 148px; padding: 0 6px 0 3px;
+        border: 0; border-radius: 7px;
+        background: var(--drp-tint-weak);
+        color: var(--dsw-alias-label-secondary);
+        font: inherit; font-size: 11.5px; font-weight: 500; line-height: 1;
+        cursor: pointer; flex: none;
+        transition: background 140ms ease, transform 140ms ease;
+      }
+      .drp-chip:hover { background: var(--drp-tint-soft); }
+      .drp-chip:active { transform: scale(0.97); }
+      .drp-chip:focus-visible {
+        outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4d7cff));
+        outline-offset: 1px;
+      }
+      .drp-chip-glyph {
+        flex: none; display: grid; place-items: center;
+        width: 16px; height: 16px; border-radius: 5px;
+        background: var(--drp-tint-soft);
+        color: var(--drp-tint);
+        font-size: 9.5px; font-weight: 700;
+      }
+      .drp-chip-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .drp-chip-x {
+        flex: none; display: grid; place-items: center;
+        color: var(--dsw-alias-label-tertiary); opacity: 0.55;
+        transition: opacity 140ms ease, color 140ms ease;
+      }
+      .drp-chip:hover .drp-chip-x { opacity: 1; color: var(--dsw-alias-label-secondary); }
+
+      .drp-panel {
+        position: fixed; z-index: 1100; box-sizing: border-box;
+        display: flex; flex-direction: column; gap: 2px;
+        width: 360px; padding: 8px;
+        border: 0; border-radius: 16px;
+        background: var(--dsw-specific-menu, rgba(252, 253, 254, 0.72));
+        backdrop-filter: var(--dsw-menu-backdrop-filter, blur(40px) saturate(150%));
+        -webkit-backdrop-filter: var(--dsw-menu-backdrop-filter, blur(40px) saturate(150%));
+        box-shadow: var(--dsw-elevation-panel, 0 0 0 0.5px rgba(127, 127, 127, 0.25), 0 18px 48px rgba(0, 0, 0, 0.18));
+        color: var(--dsw-alias-label-secondary);
+        font-size: 12px; line-height: 1.45;
+        animation: drp-pop 160ms cubic-bezier(0.2, 0.8, 0.2, 1);
+        transform-origin: top left;
+      }
+      @keyframes drp-pop {
+        from { opacity: 0; transform: translateY(-6px) scale(0.985); }
+        to { opacity: 1; transform: none; }
+      }
+      @media (prefers-reduced-motion: reduce) { .drp-panel { animation: none; } }
+
+      .drp-head { display: flex; align-items: center; gap: 8px; padding: 4px 8px 2px; }
+      .drp-head-icon { color: var(--dsw-alias-label-tertiary); display: grid; place-items: center; }
+      .drp-title { font-size: 12px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+      .drp-count { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+      .drp-hint { padding: 0 8px 6px; font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+      .drp-unload {
+        margin-left: auto; flex: none;
+        display: inline-flex; align-items: center; gap: 4px;
+        padding: 2px 8px; border: 0; border-radius: 7px;
+        background: var(--dsw-alias-fill-tsp-secondary, rgba(127, 127, 127, 0.10));
+        color: var(--dsw-alias-label-secondary);
+        font: inherit; font-size: 11px; cursor: pointer;
+        transition: background 140ms ease, color 140ms ease;
+      }
+      .drp-unload:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.16)); color: var(--dsw-alias-label-primary); }
+      .drp-unload:focus-visible {
+        outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4d7cff));
+        outline-offset: 1px;
+      }
+
+      .drp-list { display: flex; flex-direction: column; gap: 1px; overflow-y: auto; overscroll-behavior: contain; padding: 0 2px 2px; }
+      .drp-item {
+        display: flex; align-items: center; gap: 10px; width: 100%;
+        box-sizing: border-box; padding: 7px 8px; border: 0; border-radius: 10px;
+        background: transparent; color: inherit; font: inherit; text-align: left;
+        cursor: pointer;
+        transition: background 120ms ease;
+      }
+      .drp-item:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(127, 127, 127, 0.10)); }
+      .drp-item[data-active="true"] { background: var(--drp-row-tint); }
+      .drp-item[data-active="true"]:hover { background: var(--drp-tint-soft); }
+      .drp-item:disabled { cursor: default; opacity: 0.55; }
+      .drp-item:focus-visible {
+        outline: var(--dsw-focus-ring-width, 2px) solid var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary, #4d7cff));
+        outline-offset: -2px;
+      }
+
+      .drp-glyph {
+        flex: none; display: grid; place-items: center;
+        width: 28px; height: 28px; border-radius: 9px;
+        background: var(--drp-tint-weak); color: var(--drp-tint);
+        box-shadow: inset 0 0 0 1px var(--drp-tint-line);
+        font-size: 12px; font-weight: 700;
+      }
+      .drp-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+      .drp-name-row { display: flex; align-items: center; gap: 6px; min-width: 0; }
+      .drp-name { font-size: 12.5px; font-weight: 550; color: var(--dsw-alias-label-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .drp-desc { font-size: 11px; color: var(--dsw-alias-label-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .drp-meta { flex: none; display: flex; align-items: center; gap: 6px; }
+      .drp-pill {
+        display: inline-flex; align-items: center;
+        padding: 1px 6px; border-radius: 999px;
+        background: var(--dsw-alias-fill-tsp-secondary, rgba(127, 127, 127, 0.10));
+        color: var(--dsw-alias-label-tertiary);
+        font-size: 10.5px; font-weight: 500; white-space: nowrap; font-variant-numeric: tabular-nums;
+      }
+      .drp-pill[data-kind="active"] { background: var(--drp-tint-weak); color: var(--drp-tint); }
+      .drp-check { display: grid; place-items: center; color: var(--drp-tint); }
+      .drp-state { padding: 10px 8px; color: var(--dsw-alias-label-tertiary); }
+      .drp-error { display: flex; align-items: center; gap: 8px; padding: 8px; color: var(--dsw-alias-state-error-primary, #d9534f); }
+      .drp-retry {
+        flex: none; padding: 2px 8px; border: 0; border-radius: 7px;
+        background: var(--dsw-alias-fill-tsp-secondary, rgba(127, 127, 127, 0.10));
+        color: var(--dsw-alias-label-secondary); font: inherit; font-size: 11px; cursor: pointer;
+      }
+    `
+
+    /** Session whose roster panel is open; survives an entry remount. */
+    let openSession = ''
 
     const zh = {
-      label: '模式',
       open: '加载一个模式到当前会话',
       close: '收起模式列表',
-      menuTitle: '加载模式',
-      menuHint: '把某个 AgentPreset 加载进当前会话：工具随之开关，提示词交给模型。',
+      menuTitle: '模式',
+      count: '{count} 个模式',
+      menuHint: '工具随模式开关，提示词进上下文。',
       empty: '这个配置里没有可用的模式',
       loading: '加载中…',
       unload: '卸载',
-      unloadTitle: '卸载当前加载的模式，回到会话开始时的预设',
+      unloadTitle: '卸载当前加载的模式，回到会话记录的预设',
       loadedTag: '已加载',
       defaultTag: '默认',
       tools: '{count} 个工具',
@@ -88,15 +231,15 @@ window.__ModuleLoader__.load({
       retry: '重试',
     }
     const en = {
-      label: 'Mode',
       open: 'Load a mode into this session',
       close: 'Hide the mode list',
-      menuTitle: 'Load a mode',
-      menuHint: 'Load an AgentPreset into this session: its tools switch, and its prompt reaches the model.',
+      menuTitle: 'Modes',
+      count: '{count} modes',
+      menuHint: 'Tools switch with the mode; the prompt joins the context.',
       empty: 'This composition declares no usable presets',
       loading: 'Loading…',
       unload: 'Unload',
-      unloadTitle: 'Unload the runtime preset and go back to the session\'s starting preset',
+      unloadTitle: 'Unload the loaded mode and go back to the recorded preset',
       loadedTag: 'loaded',
       defaultTag: 'default',
       tools: '{count} tools',
@@ -122,16 +265,41 @@ window.__ModuleLoader__.load({
       return PALETTE[hash % PALETTE.length]
     }
 
+    /**
+     * Per-row custom properties derived from one identity colour.
+     *
+     * @param {string} tint - the row's identity colour.
+     * @returns {object} inline style with the tint variables.
+     */
+    function tintVars(tint) {
+      return {
+        '--drp-tint': tint,
+        '--drp-tint-weak': 'color-mix(in srgb, ' + tint + ' 14%, transparent)',
+        '--drp-tint-soft': 'color-mix(in srgb, ' + tint + ' 24%, transparent)',
+        '--drp-tint-line': 'color-mix(in srgb, ' + tint + ' 36%, transparent)',
+        '--drp-row-tint': 'color-mix(in srgb, ' + tint + ' 10%, transparent)',
+      }
+    }
+
     /** The first visible character of a name, used as its mode glyph. */
     function glyphOf(name, fallback) {
       const characters = Array.from(name.length > 0 ? name : fallback)
       return characters.length > 0 ? characters[0].toUpperCase() : '?'
     }
 
+    /** A request signal that fails instead of hanging. */
+    function requestSignal() {
+      try {
+        return typeof AbortSignal?.timeout === 'function' ? AbortSignal.timeout(REQUEST_TIMEOUT_MS) : undefined
+      } catch {
+        return undefined
+      }
+    }
+
     /** Read the Host's one-time token for write calls. */
     async function fetchToken() {
       const response = await fetch(TOKEN_PATH, { cache: 'no-store', signal: requestSignal() })
-      if (!response.ok) throw new Error(`token request failed (${response.status})`)
+      if (!response.ok) throw new Error('token request failed (' + response.status + ')')
       const payload = await response.json()
       if (typeof payload?.token !== 'string' || payload.token.length === 0) {
         throw new Error('token response is malformed')
@@ -141,12 +309,12 @@ window.__ModuleLoader__.load({
 
     /** Read the cheap live state for one session. */
     async function fetchState(sessionId) {
-      const response = await fetch(`${STATE_PATH}?sessionId=${encodeURIComponent(sessionId)}`, {
+      const response = await fetch(STATE_PATH + '?sessionId=' + encodeURIComponent(sessionId), {
         cache: 'no-store',
         signal: requestSignal(),
       })
       const payload = await response.json().catch(() => ({}))
-      if (!response.ok) throw new Error(`state request failed (${response.status})`)
+      if (!response.ok) throw new Error('state request failed (' + response.status + ')')
       if (payload?.ok !== true) throw new Error(typeof payload?.error === 'string' ? payload.error : 'state was refused')
       return payload
     }
@@ -155,7 +323,7 @@ window.__ModuleLoader__.load({
     async function fetchRoster() {
       const response = await fetch(PRESETS_PATH, { cache: 'no-store', signal: requestSignal() })
       const payload = await response.json().catch(() => ({}))
-      if (!response.ok) throw new Error(`roster request failed (${response.status})`)
+      if (!response.ok) throw new Error('roster request failed (' + response.status + ')')
       if (payload?.ok !== true) throw new Error(typeof payload?.error === 'string' ? payload.error : 'roster was refused')
       return Array.isArray(payload.presets) ? payload.presets : []
     }
@@ -170,10 +338,10 @@ window.__ModuleLoader__.load({
           'content-type': 'application/json',
           'x-dsh-readable-preset': token,
         },
-        body: JSON.stringify({ sessionId, action, ...action === 'load' ? { id } : {} }),
+        body: JSON.stringify({ sessionId, action, ...(action === 'load' ? { id } : {}) }),
       })
       const payload = await response.json().catch(() => ({}))
-      if (!response.ok) throw new Error(`switch request failed (${response.status})`)
+      if (!response.ok) throw new Error('switch request failed (' + response.status + ')')
       if (payload?.ok !== true) throw new Error(typeof payload?.error === 'string' ? payload.error : 'switch was refused')
       return payload
     }
@@ -182,13 +350,44 @@ window.__ModuleLoader__.load({
     function PlusGlyph() {
       return h(
         'svg',
-        { viewBox: '0 0 16 16', width: 13, height: 13, 'aria-hidden': true, style: { display: 'block' } },
+        { viewBox: '0 0 16 16', width: 12, height: 12, 'aria-hidden': true, style: { display: 'block' } },
         h('path', {
-          d: 'M8 3.2v9.6M3.2 8h9.6',
+          d: 'M8 3.4v9.2M3.4 8h9.2',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.6,
+          strokeLinecap: 'round',
+        }),
+      )
+    }
+
+    /** A small cross: the click-to-unload affordance on the pill. */
+    function CloseGlyph() {
+      return h(
+        'svg',
+        { viewBox: '0 0 8 8', width: 7, height: 7, 'aria-hidden': true, style: { display: 'block' } },
+        h('path', {
+          d: 'M1.4 1.4l5.2 5.2M6.6 1.4L1.4 6.6',
+          fill: 'none',
+          stroke: 'currentColor',
+          strokeWidth: 1.3,
+          strokeLinecap: 'round',
+        }),
+      )
+    }
+
+    /** A check mark: the active row's selection state. */
+    function CheckGlyph() {
+      return h(
+        'svg',
+        { viewBox: '0 0 12 12', width: 12, height: 12, 'aria-hidden': true, style: { display: 'block' } },
+        h('path', {
+          d: 'M2.4 6.3L4.9 8.8 9.7 3.6',
           fill: 'none',
           stroke: 'currentColor',
           strokeWidth: 1.7,
           strokeLinecap: 'round',
+          strokeLinejoin: 'round',
         }),
       )
     }
@@ -217,13 +416,15 @@ window.__ModuleLoader__.load({
       const rootRef = React.useRef(null)
       const buttonRef = React.useRef(null)
       const menuRef = React.useRef(null)
+      const itemRefs = React.useRef([])
 
       const [live, setLive] = React.useState({ status: 'idle', baseline: null, current: null, loaded: false, error: null })
       const [roster, setRoster] = React.useState({ status: 'idle', rows: [], at: 0, error: null })
-      const [open, setOpen] = React.useState(false)
+      const [open, setOpen] = React.useState(() => openSession !== '' && openSession === sessionId)
       const [box, setBox] = React.useState(null)
       const [busy, setBusy] = React.useState(false)
       const [failure, setFailure] = React.useState(null)
+      const [focusIndex, setFocusIndex] = React.useState(-1)
 
       const refreshState = React.useCallback(() => {
         if (sessionId.length === 0) return
@@ -254,61 +455,106 @@ window.__ModuleLoader__.load({
         )
       }, [])
 
+      /** Anchor the panel to the button, flipping above when the viewport is short. */
+      const place = React.useCallback(() => {
+        const rect = buttonRef.current === null ? null : buttonRef.current.getBoundingClientRect()
+        if (rect === null) {
+          setBox({ left: 8, top: 8, maxHeight: MENU_MAX_HEIGHT })
+          return
+        }
+        const left = Math.max(8, Math.min(rect.left, window.innerWidth - MENU_WIDTH - 8))
+        const below = window.innerHeight - rect.bottom - 12
+        const above = rect.top - 12
+        const maxHeight = Math.max(120, Math.min(MENU_MAX_HEIGHT, Math.max(below, above)))
+        setBox(below >= above
+          ? { left, top: rect.bottom + 6, maxHeight }
+          : { left, top: Math.max(8, rect.top - 6 - maxHeight), maxHeight })
+      }, [])
+
+      /** Close the panel and forget that it was open. */
+      const hide = React.useCallback(() => {
+        openSession = ''
+        setOpen(false)
+      }, [])
+
+      // Keep the panel anchored while the page moves under it: the chat scrolls
+      // on every tool call, and a menu that dismisses on that scroll is unusable.
+      // Only a button that left the viewport closes it.
       React.useEffect(() => {
         if (!open) return undefined
         const onPointerDown = (event) => {
           if (rootRef.current !== null && rootRef.current.contains(event.target)) return
           // The panel is portalled out of the header, so it is not under root.
           if (menuRef.current !== null && menuRef.current.contains(event.target)) return
-          setOpen(false)
+          hide()
         }
         const onKeyDown = (event) => {
-          if (event.key === 'Escape') setOpen(false)
+          if (event.key !== 'Escape') return
+          hide()
+          if (buttonRef.current !== null && typeof buttonRef.current.focus === 'function') buttonRef.current.focus()
         }
-        const onResize = () => setOpen(false)
+        const onViewportChange = () => {
+          const rect = buttonRef.current === null ? null : buttonRef.current.getBoundingClientRect()
+          if (rect === null || rect.bottom < 0 || rect.top > window.innerHeight) {
+            hide()
+            return
+          }
+          place()
+        }
         const onScroll = (event) => {
-          // Scrolling the roster itself must not dismiss it.
+          // Scrolling the roster itself must not move or dismiss it.
           if (menuRef.current !== null && event.target instanceof Node && menuRef.current.contains(event.target)) return
-          setOpen(false)
+          onViewportChange()
         }
         document.addEventListener('mousedown', onPointerDown)
         document.addEventListener('keydown', onKeyDown)
-        window.addEventListener('resize', onResize)
+        window.addEventListener('resize', onViewportChange)
         window.addEventListener('scroll', onScroll, true)
         return () => {
           document.removeEventListener('mousedown', onPointerDown)
           document.removeEventListener('keydown', onKeyDown)
-          window.removeEventListener('resize', onResize)
+          window.removeEventListener('resize', onViewportChange)
           window.removeEventListener('scroll', onScroll, true)
         }
-      }, [open])
+      }, [open, hide, place])
+
+      // A remounted entry reopens the panel it was showing, anchored again.
+      React.useEffect(() => {
+        if (open && box === null) place()
+      }, [open, box, place])
+
+      const rows = roster.rows
+      const current = live.current ?? ''
+      const activeIndex = rows.findIndex((row) => row.id === current)
+
+      React.useEffect(() => {
+        if (!open) {
+          setFocusIndex(-1)
+          return
+        }
+        if (rows.length === 0) return
+        setFocusIndex((previous) => (previous >= 0 && previous < rows.length ? previous : (activeIndex >= 0 ? activeIndex : 0)))
+      }, [open, roster.status, rows.length, activeIndex])
+
+      React.useEffect(() => {
+        if (!open || focusIndex < 0) return
+        const node = itemRefs.current[focusIndex]
+        if (node !== undefined && node !== null && typeof node.focus === 'function') node.focus()
+      }, [open, focusIndex, rows.length])
 
       if (sessionId.length === 0) return null
       if (live.status === 'unavailable') return null
 
-      const current = live.current ?? ''
-      const loadedRow = roster.rows.find((row) => row.id === current)
-      const loadedName = loadedRow?.name ?? current
-      const glyph = glyphOf(loadedName, current)
+      const loadedRow = rows.find((row) => row.id === current)
+      const loadedName = loadedRow === undefined ? current : loadedRow.name
 
       const toggle = () => {
         if (open) {
-          setOpen(false)
+          hide()
           return
         }
-        const rect = buttonRef.current === null ? null : buttonRef.current.getBoundingClientRect()
-        if (rect === null) {
-          setBox({ left: 8, top: 8, maxHeight: MENU_MAX_HEIGHT })
-        } else {
-          const left = Math.max(8, Math.min(rect.left, window.innerWidth - MENU_WIDTH - 8))
-          const below = window.innerHeight - rect.bottom - 12
-          const above = rect.top - 12
-          const maxHeight = Math.max(80, Math.min(MENU_MAX_HEIGHT, Math.max(below, above)))
-          // Flip above the button when the viewport leaves more room there.
-          setBox(below >= above
-            ? { left, top: rect.bottom + 6, maxHeight }
-            : { left, top: Math.max(8, rect.top - 6 - maxHeight), maxHeight })
-        }
+        place()
+        openSession = sessionId
         setFailure(null)
         setOpen(true)
         if (roster.status !== 'ready' || Date.now() - roster.at > ROSTER_TTL_MS) void refreshRoster()
@@ -327,300 +573,159 @@ window.__ModuleLoader__.load({
               loaded: payload.loaded === true,
               error: null,
             })
-            setOpen(false)
+            hide()
           },
           (error) => setFailure(error instanceof Error ? error.message : String(error)),
         ).finally(() => setBusy(false))
       }
 
-      const iconButton = h(
+      const onPanelKeyDown = (event) => {
+        if (rows.length === 0) return
+        if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp' && event.key !== 'Home' && event.key !== 'End') return
+        event.preventDefault()
+        setFocusIndex((previous) => {
+          const base = previous < 0 ? 0 : previous
+          if (event.key === 'Home') return 0
+          if (event.key === 'End') return rows.length - 1
+          if (event.key === 'ArrowDown') return Math.min(rows.length - 1, base + 1)
+          return Math.max(0, base - 1)
+        })
+      }
+
+      const style = h('style', { 'data-drp': '' }, PANEL_CSS)
+
+      const addButton = h(
         'button',
         {
           type: 'button',
-          title: open ? t('close') : t('open'),
+          ref: buttonRef,
+          className: 'drp-add',
+          'data-open': open ? 'true' : 'false',
+          title: open ? undefined : t('open'),
           'aria-label': t('open'),
           'aria-haspopup': 'menu',
           'aria-expanded': open ? 'true' : 'false',
-          ref: buttonRef,
           onClick: toggle,
-          style: {
-            display: 'inline-flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            width: 20,
-            height: 20,
-            padding: 0,
-            border: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.28))',
-            borderRadius: 6,
-            background: open ? 'var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.14))' : 'transparent',
-            color: 'var(--dsw-alias-label-tertiary)',
-            cursor: 'pointer',
-            flex: 'none',
-            font: 'inherit',
-          },
         },
         h(PlusGlyph),
       )
 
-      const loadedChip = live.loaded && current.length > 0
+      const chip = live.loaded && current.length > 0
         ? h(
           'button',
           {
             type: 'button',
+            className: 'drp-chip',
+            style: tintVars(tintOf(current)),
             title: t('clickToUnload', { name: loadedName }),
             'aria-label': t('clickToUnload', { name: loadedName }),
             disabled: busy,
             onClick: () => run('unload'),
-            style: {
-              display: 'inline-flex',
-              alignItems: 'center',
-              justifyContent: 'center',
-              width: 20,
-              height: 20,
-              padding: 0,
-              border: `1px solid ${tintOf(current)}`,
-              borderRadius: 6,
-              background: `${tintOf(current)}22`,
-              color: tintOf(current),
-              font: 'inherit',
-              fontSize: 11,
-              fontWeight: 600,
-              lineHeight: 1,
-              cursor: busy ? 'default' : 'pointer',
-              flex: 'none',
-              opacity: busy ? 0.6 : 1,
-            },
           },
-          glyph,
+          h('span', { className: 'drp-chip-glyph' }, glyphOf(loadedName, current)),
+          h('span', { className: 'drp-chip-name' }, loadedName),
+          h('span', { className: 'drp-chip-x' }, h(CloseGlyph)),
         )
         : null
 
-      /** The shipped frosted menu surface: translucent fill + backdrop blur. */
-      const menuMaterial = 'var(--dsw-menu-backdrop-filter, blur(40px) saturate(150%))'
+      const rowNodes = rows.map((row, index) => {
+        const active = row.id === current
+        const broken = row.broken !== undefined
+        const detail = broken
+          ? t('broken') + ': ' + String(row.broken).replace(/\n/g, ' ')
+          : row.description
+        return h(
+          'button',
+          {
+            key: row.id,
+            type: 'button',
+            role: 'menuitemradio',
+            'aria-checked': active ? 'true' : 'false',
+            'data-active': active ? 'true' : 'false',
+            className: 'drp-item',
+            style: tintVars(tintOf(row.id)),
+            disabled: busy || broken,
+            title: row.description.length > 0 ? row.description : row.name,
+            ref: (node) => { itemRefs.current[index] = node },
+            onClick: () => run('load', row.id),
+          },
+          h('span', { className: 'drp-glyph' }, glyphOf(row.name, row.id)),
+          h(
+            'span',
+            { className: 'drp-body' },
+            h(
+              'span',
+              { className: 'drp-name-row' },
+              h('span', { className: 'drp-name' }, row.name),
+              active ? h('span', { className: 'drp-pill', 'data-kind': 'active' }, t('loadedTag')) : null,
+              !active && row.isDefault ? h('span', { className: 'drp-pill' }, t('defaultTag')) : null,
+            ),
+            detail.length > 0 ? h('span', { className: 'drp-desc' }, detail) : null,
+          ),
+          h(
+            'span',
+            { className: 'drp-meta' },
+            broken ? null : h('span', { className: 'drp-pill' }, String(row.toolCount)),
+            active ? h('span', { className: 'drp-check' }, h(CheckGlyph)) : null,
+          ),
+        )
+      })
+
+      const body = roster.status === 'loading' || roster.status === 'idle'
+        ? h('div', { className: 'drp-state' }, t('loading'))
+        : roster.status === 'error'
+          ? h(
+            'div',
+            { className: 'drp-error' },
+            h('span', { style: { minWidth: 0, flex: '1' } }, roster.error),
+            h('button', { type: 'button', className: 'drp-retry', onClick: () => void refreshRoster() }, t('retry')),
+          )
+          : rows.length === 0
+            ? h('div', { className: 'drp-state' }, t('empty'))
+            : h(
+              'div',
+              { className: 'drp-list', style: { maxHeight: box === null ? 300 : Math.max(140, box.maxHeight - 104) } },
+              rowNodes,
+            )
 
       const menu = open
         ? h(
           'div',
           {
             role: 'menu',
-            'aria-label': t('menuTitle'),
             ref: menuRef,
+            className: 'drp-panel',
+            'aria-label': t('menuTitle'),
             // Shipped menus tag their surface so the dark theme can pick the
             // matching hairline colour for the elevation stroke.
             'data-menu-material': '',
+            onKeyDown: onPanelKeyDown,
             style: {
-              position: 'fixed',
               left: box === null ? 8 : box.left,
               top: box === null ? 8 : box.top,
               width: MENU_WIDTH,
               maxHeight: box === null ? MENU_MAX_HEIGHT : box.maxHeight,
-              overflowY: 'auto',
-              zIndex: 1100,
-              boxSizing: 'border-box',
-              padding: 6,
-              borderRadius: 12,
-              border: 0,
-              // `--dsw-specific-menu` is a translucent colour (`#fcfdfeb3` light,
-              // `#303136a3` dark); the frosted look is the backdrop blur on top.
-              background: 'var(--dsw-specific-menu, var(--dsw-menu-surface-fill, rgba(252,253,254,0.7)))',
-              backdropFilter: menuMaterial,
-              WebkitBackdropFilter: menuMaterial,
-              boxShadow: 'var(--dsw-elevation-panel, 0 0 0 0.5px rgba(127,127,127,0.25), 0 12px 32px rgba(0,0,0,0.18))',
-              color: 'var(--dsw-alias-label-secondary)',
-              fontSize: 12,
-              lineHeight: 1.45,
             },
           },
           h(
             'div',
-            {
-              style: {
-                display: 'flex',
-                alignItems: 'center',
-                gap: 6,
-                padding: '4px 6px 6px',
-                color: 'var(--dsw-alias-label-tertiary)',
-              },
-            },
-            h(ModeGlyph),
-            h('span', { style: { fontWeight: 500, color: 'var(--dsw-alias-label-primary)' } }, t('menuTitle')),
+            { className: 'drp-head' },
+            h('span', { className: 'drp-head-icon' }, h(ModeGlyph)),
+            h('span', { className: 'drp-title' }, t('menuTitle')),
+            h('span', { className: 'drp-count' }, roster.status === 'ready' ? t('count', { count: rows.length }) : ''),
             live.loaded
               ? h(
                 'button',
-                {
-                  type: 'button',
-                  title: t('unloadTitle'),
-                  disabled: busy,
-                  onClick: () => run('unload'),
-                  style: {
-                    marginLeft: 'auto',
-                    padding: '1px 7px',
-                    border: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.28))',
-                    borderRadius: 6,
-                    background: 'transparent',
-                    color: 'var(--dsw-alias-label-secondary)',
-                    font: 'inherit',
-                    fontSize: 11,
-                    cursor: busy ? 'default' : 'pointer',
-                  },
-                },
+                { type: 'button', className: 'drp-unload', title: t('unloadTitle'), disabled: busy, onClick: () => run('unload') },
                 t('unload'),
               )
               : null,
           ),
-          h(
-            'div',
-            { style: { padding: '0 6px 6px', color: 'var(--dsw-alias-label-tertiary)' } },
-            t('menuHint'),
-          ),
+          h('div', { className: 'drp-hint' }, busy ? t('applying') : t('menuHint')),
           failure === null
             ? null
-            : h(
-              'div',
-              { style: { padding: '0 6px 6px', color: 'var(--dsw-alias-state-error-primary)' } },
-              t('failed', { reason: failure }),
-            ),
-          roster.status === 'loading' || roster.status === 'idle'
-            ? h('div', { style: { padding: '6px' } }, t('loading'))
-            : roster.status === 'error'
-              ? h(
-                'div',
-                {
-                  style: {
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 8,
-                    padding: '6px',
-                    color: 'var(--dsw-alias-state-error-primary)',
-                  },
-                },
-                h('span', { style: { minWidth: 0, flex: '1' } }, roster.error),
-                h(
-                  'button',
-                  {
-                    type: 'button',
-                    onClick: () => void refreshRoster(),
-                    style: {
-                      flex: 'none',
-                      padding: '1px 8px',
-                      border: '1px solid var(--dsw-alias-border-l1, rgba(127,127,127,0.28))',
-                      borderRadius: 6,
-                      background: 'transparent',
-                      color: 'var(--dsw-alias-label-secondary)',
-                      font: 'inherit',
-                      fontSize: 11,
-                      cursor: 'pointer',
-                    },
-                  },
-                  t('retry'),
-                ),
-              )
-              : roster.rows.length === 0
-                ? h('div', { style: { padding: '6px' } }, t('empty'))
-                : roster.rows.map((row) => {
-                  const active = row.id === current
-                  const tint = tintOf(row.id)
-                  return h(
-                    'button',
-                    {
-                      type: 'button',
-                      key: row.id,
-                      role: 'menuitem',
-                      disabled: busy || row.broken !== undefined,
-                      title: row.description,
-                      onClick: () => run('load', row.id),
-                      style: {
-                        display: 'flex',
-                        alignItems: 'flex-start',
-                        gap: 8,
-                        width: '100%',
-                        boxSizing: 'border-box',
-                        padding: '6px 8px',
-                        border: 0,
-                        borderRadius: 8,
-                        background: active ? 'var(--dsw-alias-interactive-bg-hover, rgba(127,127,127,0.12))' : 'transparent',
-                        color: row.broken === undefined ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-label-caption)',
-                        font: 'inherit',
-                        fontSize: 12,
-                        lineHeight: 1.45,
-                        textAlign: 'left',
-                        cursor: busy || row.broken !== undefined ? 'default' : 'pointer',
-                        opacity: row.broken === undefined ? 1 : 0.7,
-                      },
-                    },
-                    h(
-                      'span',
-                      {
-                        style: {
-                          flex: 'none',
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          width: 20,
-                          height: 20,
-                          marginTop: 1,
-                          borderRadius: 6,
-                          background: `${tint}22`,
-                          border: `1px solid ${tint}66`,
-                          color: tint,
-                          fontSize: 11,
-                          fontWeight: 600,
-                        },
-                      },
-                      glyphOf(row.name, row.id),
-                    ),
-                    h(
-                      'span',
-                      { style: { display: 'flex', flexDirection: 'column', gap: 1, minWidth: 0, flex: '1' } },
-                      h(
-                        'span',
-                        { style: { display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 } },
-                        h(
-                          'span',
-                          {
-                            style: {
-                              color: 'var(--dsw-alias-label-primary)',
-                              fontWeight: 500,
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            },
-                          },
-                          row.name,
-                        ),
-                        active
-                          ? h('span', { style: { color: tint, fontSize: 11 } }, t('loadedTag'))
-                          : null,
-                        row.isDefault && !active
-                          ? h('span', { style: { color: 'var(--dsw-alias-label-caption)', fontSize: 11 } }, t('defaultTag'))
-                          : null,
-                      ),
-                      h(
-                        'span',
-                        { style: { color: 'var(--dsw-alias-label-tertiary)', fontSize: 11 } },
-                        row.broken === undefined
-                          ? row.toolCount === 0 ? t('noTools') : t('tools', { count: row.toolCount })
-                          : `${t('broken')}: ${String(row.broken).replaceAll('\n', ' ')}`,
-                      ),
-                      row.description.length > 0
-                        ? h(
-                          'span',
-                          {
-                            style: {
-                              color: 'var(--dsw-alias-label-tertiary)',
-                              fontSize: 11,
-                              display: '-webkit-box',
-                              WebkitLineClamp: 2,
-                              WebkitBoxOrient: 'vertical',
-                              overflow: 'hidden',
-                            },
-                          },
-                          row.description,
-                        )
-                        : null,
-                    ),
-                  )
-                }),
+            : h('div', { className: 'drp-error', style: { padding: '4px 8px 8px' } }, t('failed', { reason: failure })),
+          body,
         )
         : null
 
@@ -630,12 +735,10 @@ window.__ModuleLoader__.load({
 
       return h(
         'span',
-        {
-          ref: rootRef,
-          style: { display: 'inline-flex', alignItems: 'center', gap: 4, flex: 'none' },
-        },
-        iconButton,
-        loadedChip,
+        { ref: rootRef, className: 'drp-root' },
+        style,
+        addButton,
+        chip,
         overlay,
       )
     }

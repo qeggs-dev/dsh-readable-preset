@@ -53,6 +53,8 @@ prompt is delivered here as context. Read it as the mode you now run: …
 - 一个模式都没加载时只有 `+`。
 - 宿主进程里没有这个会话（例如已归档）时整个控件不渲染。
 - 列表浮层 **portal 到 `document.body`**：会话标题栏所在的标题簇带 `overflow: clip` 与渐隐遮罩（长标题淡出用），浮层若以 `position: fixed` 渲染在原地，会被裁成按钮下方一条几像素的细边——看起来「菜单是空的／一直加载中」，其实内容早已渲染。槽位文档也写明覆盖层必须 portal。缺少 `react-dom` 种子时自动退回原地渲染。
+- 浮层**不会因为会话滚动而关闭**：打开后它跟随 `+` 按钮重新定位，只有按钮滚出视口、点击外部、按 Esc 或切换模式成功时才关闭。之前它监听全局 `scroll` 就直接 `setOpen(false)`，于是模型每调用一次工具、聊天区自动滚到底，菜单就自己消失——现在只在锚点离屏时关闭。
+- 组件被重新挂载时（会话更新可能触发）会恢复原来的展开状态：`open` 的种子取自模块级 `openSession`，否则一次重挂就会把面板吞掉。
 - 浮层用 shipped 菜单材质，不自己拼颜色：`background: var(--dsw-specific-menu)`（半透明，`#fcfdfeb3` / 深色 `#303136a3`）+ `backdrop-filter: var(--dsw-menu-backdrop-filter)`（`blur(40px) saturate(150%)`）+ `box-shadow: var(--dsw-elevation-panel)`（含 0.5px elevation stroke），并带 `data-menu-material` 以让深色主题选对描边色。**少了 `backdrop-filter` 就只剩半透明底色，看着是「透明」而不是毛玻璃。**
 
 ## 语义与边界
