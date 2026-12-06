@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-readable-preset",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "private": true,
   "type": "module",
   "description": "Read, load, and unload AgentPresets from a running session: three model tools plus a mode switch beside the session's preset label. Loading splices the preset's persona prompt into the session as context and is remembered as a runtime overlay, so the mode survives a restart without rewriting the session's own preset.",

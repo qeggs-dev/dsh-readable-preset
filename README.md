@@ -53,6 +53,7 @@ prompt is delivered here as context. Read it as the mode you now run: …
 - 一个模式都没加载时只有 `+`。
 - 宿主进程里没有这个会话（例如已归档）时整个控件不渲染。
 - 列表浮层 **portal 到 `document.body`**：会话标题栏所在的标题簇带 `overflow: clip` 与渐隐遮罩（长标题淡出用），浮层若以 `position: fixed` 渲染在原地，会被裁成按钮下方一条几像素的细边——看起来「菜单是空的／一直加载中」，其实内容早已渲染。槽位文档也写明覆盖层必须 portal。缺少 `react-dom` 种子时自动退回原地渲染。
+- **钩子必须写在早退之前**：组件里两个 `return null`（无 sessionId / 宿主说会话没加载）之后的任何 `useRef`/`useEffect` 都会造成「Rendered more hooks than during the previous render」——一旦 `/state` 有一次失败把 `unavailable` 翻过去，下一次渲染就抛错、整个槽位条目被清空，表现为「加号和胶囊有时整个消失」。1.3.3 已把全部钩子移到早退之前，并给 `glyphOf` / `description` 做了类型兜底。
 - **快速连点只保留最后一次**：120ms 内的点击合并成一次请求；已有请求在飞时，新点击会替换待发送的那一个（不排队）。所以最终状态永远是你最后点的模式，中间的点击被覆盖而不是逐个执行。
 - 浮层**不会因为会话滚动而关闭**：打开后它跟随 `+` 按钮重新定位，只有按钮滚出视口、点击外部、按 Esc 或切换模式成功时才关闭。之前它监听全局 `scroll` 就直接 `setOpen(false)`，于是模型每调用一次工具、聊天区自动滚到底，菜单就自己消失——现在只在锚点离屏时关闭。
 - 组件被重新挂载时（会话更新可能触发）会恢复原来的展开状态：`open` 的种子取自模块级 `openSession`，否则一次重挂就会把面板吞掉。

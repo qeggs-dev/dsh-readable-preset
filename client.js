@@ -285,7 +285,10 @@ window.__ModuleLoader__.load({
 
     /** The first visible character of a name, used as its mode glyph. */
     function glyphOf(name, fallback) {
-      const characters = Array.from(name.length > 0 ? name : fallback)
+      const text = typeof name === 'string' && name.length > 0
+        ? name
+        : typeof fallback === 'string' && fallback.length > 0 ? fallback : '?'
+      const characters = Array.from(text)
       return characters.length > 0 ? characters[0].toUpperCase() : '?'
     }
 
@@ -419,6 +422,13 @@ window.__ModuleLoader__.load({
       const buttonRef = React.useRef(null)
       const menuRef = React.useRef(null)
       const itemRefs = React.useRef([])
+      // Hooks must stay unconditional: these used to sit after the early
+      // returns below, so a /state hiccup that flipped `unavailable` changed the
+      // hook count and made React throw on the next render ("Rendered more hooks
+      // than during the previous render") — which blanked this slot entry.
+      const pendingRef = React.useRef(null)
+      const drainingRef = React.useRef(false)
+      const timerRef = React.useRef(null)
 
       const [live, setLive] = React.useState({ status: 'idle', baseline: null, current: null, loaded: false, error: null })
       const [roster, setRoster] = React.useState({ status: 'idle', rows: [], at: 0, error: null })
@@ -544,6 +554,10 @@ window.__ModuleLoader__.load({
         if (node !== undefined && node !== null && typeof node.focus === 'function') node.focus()
       }, [open, focusIndex, rows.length])
 
+      React.useEffect(() => () => {
+        if (timerRef.current !== null) clearTimeout(timerRef.current)
+      }, [])
+
       if (sessionId.length === 0) return null
       if (live.status === 'unavailable') return null
 
@@ -562,14 +576,10 @@ window.__ModuleLoader__.load({
         if (roster.status !== 'ready' || Date.now() - roster.at > ROSTER_TTL_MS) void refreshRoster()
       }
 
-      // Rapid changes coalesce to the newest one. A click made while a change is
-      // in flight replaces whatever was pending, and clicks within one frame of
-      // each other collapse into a single request, so the session ends on the
-      // last mode picked instead of replaying every intermediate one.
-      const pendingRef = React.useRef(null)
-      const drainingRef = React.useRef(false)
-      const timerRef = React.useRef(null)
-
+      // Rapid changes coalesce to the newest one: a click made while a change is
+      // in flight replaces whatever was pending, and clicks inside one window
+      // collapse into a single request, so the session ends on the last mode
+      // picked instead of replaying every intermediate one.
       const applyOne = async (next) => {
         try {
           const payload = await applyMode(sessionId, next.action, next.id)
@@ -612,10 +622,6 @@ window.__ModuleLoader__.load({
           void drain()
         }, CLICK_COALESCE_MS)
       }
-
-      React.useEffect(() => () => {
-        if (timerRef.current !== null) clearTimeout(timerRef.current)
-      }, [])
 
       const onPanelKeyDown = (event) => {
         if (rows.length === 0) return
@@ -670,7 +676,7 @@ window.__ModuleLoader__.load({
         const broken = row.broken !== undefined
         const detail = broken
           ? t('broken') + ': ' + String(row.broken).replace(/\n/g, ' ')
-          : row.description
+          : typeof row.description === 'string' ? row.description : ''
         return h(
           'button',
           {
@@ -682,7 +688,7 @@ window.__ModuleLoader__.load({
             className: 'drp-item',
             style: tintVars(tintOf(row.id)),
             disabled: broken,
-            title: row.description.length > 0 ? row.description : row.name,
+            title: typeof row.description === 'string' && row.description.length > 0 ? row.description : row.name,
             ref: (node) => { itemRefs.current[index] = node },
             onClick: () => run('load', row.id),
           },
