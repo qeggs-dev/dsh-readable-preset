@@ -198,6 +198,76 @@ function renderPromptNotice(document, prompt) {
 }
 
 /**
+ * Render the context notice that announces an unload.
+ *
+ * A load hands over the prompt of the mode it brings; an unload has no such
+ * prompt of its own, so the notice names the preset that is in effect again and
+ * carries that preset's persona when it declares one, which is what the model
+ * must follow instead of the mode being removed.
+ *
+ * @param loaded - the preset that was removed.
+ * @param baseline - the preset the session records as its own.
+ * @param prompt - the restored persona prompt, or an empty string when absent.
+ * @returns the notice text.
+ */
+function renderUnloadNotice(loaded, baseline, prompt) {
+  const lines = [
+    `[${NOTICE_KIND}] Agent preset "${loaded}" was unloaded from this session. Its tools and persona are no longer`,
+    `in effect; the session is back on "${baseline}".`,
+  ]
+  if (prompt.length > 0) {
+    lines.push(
+      'The persona prompt below is the one in effect now: follow it from your next message on, and stop following the',
+      "unloaded mode's framing.",
+      '',
+      '<persona-prompt>',
+      prompt,
+      '</persona-prompt>',
+    )
+  } else {
+    lines.push('That preset declares no persona prompt of its own, so no preset persona leads the system prompt now.')
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Splice the restored preset's persona into the session as context on unload.
+ *
+ * Delivery failure is reported, never thrown: the composition already changed
+ * and the tool result still tells the model what it runs now.
+ *
+ * @param ctx - Host context with the prompt registry.
+ * @param agent - the target agent.
+ * @param loaded - the preset that was removed.
+ * @param baseline - the preset now in effect.
+ * @returns whether the notice reached the inbox, and why not when it did not.
+ */
+async function deliverUnloadNotice(ctx, agent, loaded, baseline) {
+  let prompt = ''
+  try {
+    if (await presetDeclaresPersona(ctx, baseline)) prompt = await readPresetPrompt(ctx, agent)
+  } catch (error) {
+    return { ok: false, reason: `the restored prompt could not be read (${reasonOf(error)})` }
+  }
+  const capped = prompt.length > MAX_PROMPT_CHARS
+    ? `${prompt.slice(0, MAX_PROMPT_CHARS)}\n…(prompt truncated at ${String(MAX_PROMPT_CHARS)} characters)`
+    : prompt
+  try {
+    agent.inject(createUserMessage({
+      content: textBlock(renderUnloadNotice(loaded, baseline, capped)),
+      source: {
+        kind: NOTICE_KIND,
+        form: 'notice',
+        summary: `Agent preset "${loaded}" unloaded`,
+      },
+    }))
+  } catch (error) {
+    return { ok: false, reason: `delivery to the session inbox failed (${reasonOf(error)})` }
+  }
+  return { ok: true, chars: capped.length, persona: capped.length > 0 }
+}
+
+/**
  * Splice the loaded preset's persona prompt into the session as context.
  *
  * Delivery failure is reported, never thrown: the switch already happened and
@@ -526,7 +596,8 @@ async function unloadPreset(ctx, agent) {
   }
   await ctx.agentPresets.recompose(agent.ctx, baseline)
   const forgotten = forgetOverlay(agent.id)
-  return { changed: true, baseline, current: baseline, forgotten }
+  const injection = await deliverUnloadNotice(ctx, agent, current ?? 'the runtime preset', baseline)
+  return { changed: true, baseline, current: baseline, forgotten, injection }
 }
 
 /**
@@ -772,10 +843,12 @@ export function apply(ctx) {
   ctx.effect(() => ctx.tools.register({
     name: 'unload_agent_preset',
     description:
-      'Restore the preset this session records as its own, removing whatever preset was loaded at runtime. The loaded ' +
-      'prompt stays in the conversation as history; only the capability is removed, so the tool set and the system ' +
-      'prompt persona go back to the recorded mode, and the overlay record is dropped so a restart will not re-apply ' +
-      'the load. Fails when this session records no preset or when nothing is loaded.',
+      'Restore the preset this session records as its own, removing whatever preset was loaded at runtime. The tool set ' +
+      'and the system prompt persona go back to the recorded mode, and the overlay record is dropped so a restart will ' +
+      'not re-apply the load. A context message announcing the unload is spliced into this session, carrying the ' +
+      "restored preset's persona prompt when it declares one, so the mode that was just removed stops framing you. " +
+      'The loaded prompt itself stays in the conversation as history. Fails when this session records no preset or ' +
+      'when nothing is loaded.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -808,7 +881,14 @@ export function apply(ctx) {
       const recorded = result.forgotten.ok
         ? ' The overlay record is dropped, so a restart will not re-apply the load.'
         : ` The overlay record could not be dropped (${result.forgotten.reason}); a restart may re-apply the load.`
-      return { text: `Purpose: ${purpose}\n\n${text}${recorded}` }
+      const injection = result.injection === undefined
+        ? ''
+        : result.injection.ok
+          ? result.injection.persona === true
+            ? ` The restored persona prompt was delivered into this session as context (${String(result.injection.chars)} characters).`
+            : ' A context notice announcing the unload was delivered into this session.'
+          : ` The context notice was not delivered (${result.injection.reason}).`
+      return { text: `Purpose: ${purpose}\n\n${text}${recorded}${injection}` }
     },
   }), 'readable-preset: unload tool')
 
