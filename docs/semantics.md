@@ -26,6 +26,19 @@
 
 0.3 起这个清单是**该作用域对模型可见的表面**：PTC 模式的预设只会列出 `run_code` 一个，那批内层工具是在程序里才拿到的。这不是 bug。
 
+## 为什么不做「预设叠加」
+
+DSH 里一个 Agent 只绑定一个预设修订：每张声明会建一棵自己的 Loader 子树（`dsh-agent-preset-registry` 的 `PresetTree`），`recompose(ctx, id)` 换的是整棵树；registry 的 README 也写明 override 「replaces the complete child list and does not automatically merge」。平台没有把两棵子树合并成一根的 API，所以「在当前预设上再叠一个」不是本插件少写了一步，而是没有可调的入口。
+
+需要「在几个模式之间来回切」时，现在的做法已经够用：菜单里一次点击即切换（单覆盖层），不叠加。
+
+**如果以后真要做叠加**，先记下的设计规则是：**系统提示词保持原样，只把新预设的 persona 提示词注入进上下文**，不重新挂载 persona 行。注意这是未来实现时的约束，不是当前行为——现在 `load_agent_preset` 会真的换 persona（`recompose` 重新绑定整棵树）。
+
+可选的实现路径只有两条，代价都写在这里备查：
+
+1. **合并成新声明**：按并集生成临时 bundle（`plugins` = A.rows ∪ B.rows）装进 profile，再 `recompose` 过去。能力是真叠加，但要写 profile、要 Full access 或审批，且每个新组合都会多出一个声明。
+2. **运行时追加**：绕过 registry 把 B 的 row 挂进 A 的树，卸载时 dispose。不写 profile、可回退，但依赖 `cordis-plugin-loader` 的内部 `EntryTree`，跨版本会碎，也不走激活审计。
+
 ## 已知限制
 
 - 覆盖层按 **session id** 记忆：从别的会话 fork 出来的新会话不会继承覆盖层（fork 后按自己的记录跑）；被删掉的会话在记录文件里会留一行，`agent/created` 时发现预设不可用会自动丢弃。
