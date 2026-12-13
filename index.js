@@ -38,6 +38,8 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
+import { scopedToolNames } from './lib/tool-names.js'
+
 /** Cordis plugin name. */
 export const name = 'readable-preset'
 
@@ -462,8 +464,7 @@ function runningPreset(ctx, agent) {
 async function presetTools(ctx, id) {
   const lease = await ctx.agentPresets.acquireScope(id)
   try {
-    const names = ctx.tools.schemas(lease.key).map((schema) => schema.name)
-    return [...new Set(names)].sort()
+    return scopedToolNames(ctx.tools, lease.key)
   } finally {
     const dispose = lease?.[Symbol.asyncDispose]
     if (typeof dispose === 'function') await dispose.call(lease)

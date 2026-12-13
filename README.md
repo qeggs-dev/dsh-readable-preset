@@ -67,7 +67,7 @@ prompt is delivered here as context. Read it as the mode you now run: …
 - **为什么不用会话日志**：写 `agent-preset/selected` 的确能让宿主自己恢复，但那等于把加载变成「换主模式」——标题栏、`session_info`、恢复路径都会认这个新预设，卸载也只能再写一条回去。覆盖层记在插件侧，主模式始终干净。
 - **loaded 是推导出来的**：`当前组装 !== 会话记录的预设` 即为已加载。界面每 5 秒读一次这个三字段的廉价状态，因为加载也可能来自模型工具。
 - **基线用 `agentPreset` 投影**（起始值取自会话头，再被合法选择推进），不用 `header.agentPreset`：会话在首轮前合法换过预设后，会话头就不准了。
-- **工具清单来自注册表**：用 `acquireScope` 借到该预设的作用域，再 `tools.schemas(scope)` 读出「跑这个预设时能看到的工具」——含全局工具，不含 PTC 的 `run_code` 之外的特例处理。
+- **工具清单来自注册表**：用 `acquireScope` 借到该预设的作用域，再 `tools.schemas(scope)`（DSH 0.3 起改名为 `tools.getAll(scope)`，插件按能力探测两代 API）读出「跑这个预设时能看到的工具」——含全局工具，不含 PTC 的 `run_code` 之外的特例处理。
 
 ## 安装 / 卸载
 
