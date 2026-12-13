@@ -3,6 +3,9 @@
   "version": "1.4.1",
   "private": true,
   "type": "module",
+  "author": "Qeggs",
+  "license": "MIT",
+  "keywords": ["dsh", "dsh-plugin", "agent-preset", "preset", "persona", "mode-switch"],
   "description": "Read, load, and unload AgentPresets from a running session: three model tools plus a mode switch beside the session's preset label. Loading splices the preset's persona prompt into the session as context and is remembered as a runtime overlay, so the mode survives a restart without rewriting the session's own preset.",
   "exports": {
     ".": "./index.js",
@@ -20,7 +23,10 @@
     "cordis.patch.yml",
     "locale/*.json",
     "icon.svg",
-    "README.md"
+    "README.md",
+    "SKILL.md",
+    "LICENSE",
+    "docs"
   ],
   "dsh": {
     "bundle": {
