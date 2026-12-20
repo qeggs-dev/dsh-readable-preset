@@ -8,8 +8,10 @@
  *
  * The header label keeps reporting the preset the session records; this
  * control reports the composition the session is running now. Loadedness is
- * polled cheaply because a load can also come from the model's tool, and the
- * Host owns the only truth.
+ * pushed: a mounted control holds one Server-Sent Events stream open, and the
+ * Host sends a fresh snapshot whenever a lifecycle event could have changed
+ * it (the model's tool, a platform selection, a re-created session). The Host
+ * owns the only truth; the stream just carries it here.
  *
  * The panel is portalled out of the clipped title cluster and styled with a
  * plugin-scoped stylesheet (hover, focus, entry animation), so it looks like a
@@ -50,8 +52,10 @@ window.__ModuleLoader__.load({
     const PRESETS_PATH = '/readable-preset/presets'
     const APPLY_PATH = '/readable-preset/apply'
 
-    /** How often the cheap loaded-state read runs while the control is mounted. */
-    const STATE_INTERVAL_MS = 5000
+    /** The Host pushes live state over this Server-Sent Events stream. */
+    const EVENTS_PATH = '/readable-preset/events'
+    /** Reconnect delay after a stream the browser gave up on (readyState CLOSED). */
+    const STATE_RETRY_MS = 3000
     /** How long a roster read is reused before opening the menu refreshes it. */
     const ROSTER_TTL_MS = 30000
     /** Panel width, shared by the anchor math and the panel. */
@@ -438,26 +442,94 @@ window.__ModuleLoader__.load({
       const [failure, setFailure] = React.useState(null)
       const [focusIndex, setFocusIndex] = React.useState(-1)
 
-      const refreshState = React.useCallback(() => {
-        if (sessionId.length === 0) return
-        fetchState(sessionId).then(
-          (payload) => setLive({
+      const acceptState = React.useCallback((payload) => {
+        if (payload?.ok === true) {
+          setLive({
             status: 'ready',
             baseline: typeof payload.baseline === 'string' ? payload.baseline : null,
             current: typeof payload.current === 'string' ? payload.current : null,
             loaded: payload.loaded === true,
             error: null,
-          }),
-          (error) => setLive({ status: 'unavailable', baseline: null, current: null, loaded: false, error: error instanceof Error ? error.message : String(error) }),
-        )
-      }, [sessionId])
+          })
+          return
+        }
+        setLive({
+          status: 'unavailable',
+          baseline: null,
+          current: null,
+          loaded: false,
+          error: typeof payload?.error === 'string' ? payload.error : 'state was refused',
+        })
+      }, [])
 
+      // Live state is pushed: the Host sends a snapshot when the stream opens
+      // and another whenever a lifecycle event could have changed it (a load
+      // from the model's tool, a platform preset selection, a re-created
+      // session). No interval is needed. A dropped stream is retried by the
+      // browser, and every reconnect starts with a fresh snapshot.
       React.useEffect(() => {
         if (sessionId.length === 0) return undefined
-        refreshState()
-        const timer = setInterval(refreshState, STATE_INTERVAL_MS)
-        return () => clearInterval(timer)
-      }, [sessionId, refreshState])
+        const streamUrl = EVENTS_PATH + '?sessionId=' + encodeURIComponent(sessionId)
+
+        if (typeof window.EventSource === 'function') {
+          let source = null
+          let retry = null
+          const connect = () => {
+            retry = null
+            source = new window.EventSource(streamUrl)
+            source.addEventListener('state', (event) => {
+              if (typeof event.data !== 'string') return
+              let payload
+              try {
+                payload = JSON.parse(event.data)
+              } catch {
+                return
+              }
+              acceptState(payload)
+            })
+            source.onerror = () => {
+              // While CONNECTING the browser retries on its own. A CLOSED
+              // stream will not, so reconnect from here — never by polling.
+              if (source === null || source.readyState !== 2) return
+              source.close()
+              source = null
+              retry = window.setTimeout(connect, STATE_RETRY_MS)
+            }
+          }
+          connect()
+          return () => {
+            if (retry !== null) window.clearTimeout(retry)
+            if (source !== null) source.close()
+            source = null
+          }
+        }
+
+        // Last resort for a page without EventSource: one read on mount and one
+        // more when the tab becomes visible again. Still no interval.
+        let active = true
+        const refresh = () => fetchState(sessionId).then(
+          (payload) => { if (active) acceptState(payload) },
+          (error) => {
+            if (!active) return
+            setLive({
+              status: 'unavailable',
+              baseline: null,
+              current: null,
+              loaded: false,
+              error: error instanceof Error ? error.message : String(error),
+            })
+          },
+        )
+        refresh()
+        const onVisible = () => { if (document.visibilityState === 'visible') refresh() }
+        document.addEventListener('visibilitychange', onVisible)
+        window.addEventListener('focus', onVisible)
+        return () => {
+          active = false
+          document.removeEventListener('visibilitychange', onVisible)
+          window.removeEventListener('focus', onVisible)
+        }
+      }, [sessionId, acceptState])
 
       const refreshRoster = React.useCallback(() => {
         setRoster((previous) => ({ ...previous, status: 'loading' }))

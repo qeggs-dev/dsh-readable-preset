@@ -39,6 +39,7 @@ import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 import { scopedToolNames } from './lib/tool-names.js'
+import { createStateHub, stateEventFrame } from './lib/state-hub.js'
 
 /** Cordis plugin name. */
 export const name = 'readable-preset'
@@ -50,6 +51,10 @@ export const inject = ['tools', 'agentPresets', 'agents', 'sessionProjections', 
 const TOKEN_PATH = '/readable-preset/token'
 /** Cheap live state: the session's recorded and running preset. */
 const STATE_PATH = '/readable-preset/state'
+/** Server-Sent Events stream that pushes the state when it changes. */
+const EVENTS_PATH = '/readable-preset/events'
+/** Comment heartbeat on an idle event stream, keeping proxies from closing it. */
+const HEARTBEAT_MS = 25000
 /** The preset roster, with each preset's composed tool names. */
 const PRESETS_PATH = '/readable-preset/presets'
 /** Load / unload entry point shared with the mode switch. */
@@ -740,6 +745,25 @@ export function apply(ctx) {
     return ctx.agents.get(sessionId)
   }
 
+  // Live state is pushed over /events only when a lifecycle event says it may
+  // have changed. The snapshot a subscriber gets on connect is the same
+  // payload /state answers with (that one-shot read stays as the fallback).
+  const hub = createStateHub((sessionId) => {
+    const agent = agentOf(sessionId)
+    if (agent === undefined) return { ok: false, error: 'This session is not loaded in the Host process.' }
+    return { ok: true, ...liveState(ctx, agent) }
+  })
+
+  // `tools/change` is emitted by the preset registry after every recompose,
+  // whoever called it (our tools, the HTTP apply route, a platform switch).
+  ctx.effect(() => ctx.on('tools/change', () => hub.publish()), 'readable-preset: push state on tools/change')
+  ctx.effect(() => ctx.on('agent-preset/selected', (sessionId) => hub.publish(sessionId)), 'readable-preset: push state on preset selection')
+  ctx.effect(() => ctx.on('agent/disposed', ({ agent }) => hub.publish(agent?.id)), 'readable-preset: push state on agent disposal')
+
+  /** Open SSE responses, so unloading the plugin ends them instead of leaking them. */
+  const streams = new Set()
+  ctx.effect(() => () => { for (const stop of [...streams]) stop() }, 'readable-preset: close state streams')
+
   // Re-apply a remembered overlay when a session is created again — a resume
   // after a restart included. `agent/created` is serial and awaited before
   // creation resolves, so the overlay is in place before the first step.
@@ -760,6 +784,7 @@ export function apply(ctx) {
       }
       ctx.logger?.warn?.(`readable-preset: could not re-apply the overlay for "${agent.id}": ${reasonOf(error)}`)
     }
+    hub.publish(agent.id)
   }), 'readable-preset: re-apply overlay')
 
   ctx.effect(() => ctx.tools.register({
@@ -836,7 +861,12 @@ export function apply(ctx) {
       if (exec.agent === undefined) throw new Error('load_agent_preset needs an owning agent session.')
       const id = typeof args?.id === 'string' ? args.id.trim() : ''
       if (id.length === 0) throw new Error('`id` must name a preset from list_agent_presets.')
-      const loaded = await serializeApply(exec.agent.id, () => loadPreset(ctx, exec.agent, id))
+      let loaded
+      try {
+        loaded = await serializeApply(exec.agent.id, () => loadPreset(ctx, exec.agent, id))
+      } finally {
+        hub.publish(exec.agent.id)
+      }
       return { text: `Purpose: ${purpose}\n\n${renderLoaded(loaded, liveState(ctx, exec.agent))}` }
     },
   }), 'readable-preset: load tool')
@@ -873,7 +903,12 @@ export function apply(ctx) {
     async execute(args, exec) {
       const purpose = requireDescription(args)
       if (exec.agent === undefined) throw new Error('unload_agent_preset needs an owning agent session.')
-      const result = await serializeApply(exec.agent.id, () => unloadPreset(ctx, exec.agent))
+      let result
+      try {
+        result = await serializeApply(exec.agent.id, () => unloadPreset(ctx, exec.agent))
+      } finally {
+        hub.publish(exec.agent.id)
+      }
       const state = liveState(ctx, exec.agent)
       const text = result.changed
         ? `Unloaded the runtime preset. This session is back on "${result.baseline}"; its tools and persona are ` +
@@ -918,6 +953,54 @@ export function apply(ctx) {
       return
     }
     sendJson(res, 200, { ok: true, ...liveState(ctx, agent) })
+  })
+
+  // Server-Sent Events: the Client keeps one stream per mounted control and
+  // receives a snapshot on connect and whenever a lifecycle event above says
+  // the state changed. The response stays open until the Client leaves.
+  route(EVENTS_PATH, (req, res) => {
+    if (req.method !== 'GET') {
+      res.writeHead(405).end()
+      return
+    }
+    const url = new URL(req.url ?? '/', 'http://localhost')
+    const sessionId = url.searchParams.get('sessionId') ?? ''
+    if (sessionId.length === 0) {
+      sendJson(res, 400, { ok: false, error: '`sessionId` is required.' })
+      return
+    }
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-store, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+    })
+    res.flushHeaders?.()
+    res.write('retry: 3000\n\n')
+
+    let closed = false
+    let unsubscribe = () => {}
+    const heartbeat = setInterval(() => {
+      if (!res.writableEnded) res.write(': heartbeat\n\n')
+    }, HEARTBEAT_MS)
+    const stop = () => {
+      if (closed) return
+      closed = true
+      clearInterval(heartbeat)
+      unsubscribe()
+      streams.delete(dispose)
+    }
+    const dispose = () => {
+      stop()
+      if (!res.writableEnded) res.end()
+    }
+    unsubscribe = hub.subscribe(sessionId, (payload) => {
+      if (res.writableEnded || res.destroyed === true) return
+      res.write(stateEventFrame(payload))
+    })
+    streams.add(dispose)
+    req.on('close', stop)
+    res.on('close', stop)
   })
 
   route(PRESETS_PATH, (req, res) => {
@@ -974,8 +1057,8 @@ export function apply(ctx) {
           ? unloadPreset(ctx, agent)
           : loadPreset(ctx, agent, typeof payload?.id === 'string' ? payload.id.trim() : '')))
         Promise.resolve(task).then(
-          () => sendJson(res, 200, { ok: true, ...liveState(ctx, agent) }),
-          (error) => sendJson(res, 200, { ok: false, error: reasonOf(error) }),
+          () => { hub.publish(agent.id); sendJson(res, 200, { ok: true, ...liveState(ctx, agent) }) },
+          (error) => { hub.publish(agent.id); sendJson(res, 200, { ok: false, error: reasonOf(error) }) },
         )
       },
       (error) => sendJson(res, 400, { ok: false, error: reasonOf(error) }),
