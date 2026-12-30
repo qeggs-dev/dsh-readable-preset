@@ -31,7 +31,7 @@ function createHarness() {
     },
     emit(name, ...args) { for (const listener of [...(listeners.get(name) ?? [])]) listener(...args) },
     tools: { register() { return () => {} } },
-    agentPresets: { composedPreset: (agentCtx) => (agentCtx === agent.ctx ? state.running : undefined) },
+    agentPresets: { composedPreset: (agentCtx) => (agentCtx === agent.ctx ? state.running : undefined), recompose() {} },
     agents: { get: (id) => (state.present && id === agent.id ? agent : undefined) },
     sessionProjections: { stateOf: (session, key) => (session === agent.session && key === 'agentPreset' ? state.recorded : undefined) },
     systemPrompt: {},
@@ -85,11 +85,11 @@ test('GET /events streams the initial snapshot and pushes only real state change
     assert.equal(res.statusCode, 200)
     assert.match(String(res.headers['content-type']), /^text\/event-stream/)
     assert.equal(res.headers['cache-control'], 'no-store, no-transform')
-    assert.deepEqual(snapshots(res), [{ ok: true, baseline: 'chat', current: 'chat', loaded: false }])
+    assert.deepEqual(snapshots(res), [{ ok: true, baseline: 'chat', current: 'chat', loaded: false, api: 'recompose' }])
 
     h.state.running = 'investigate'
     h.ctx.emit('tools/change')
-    assert.deepEqual(snapshots(res).at(-1), { ok: true, baseline: 'chat', current: 'investigate', loaded: true })
+    assert.deepEqual(snapshots(res).at(-1), { ok: true, baseline: 'chat', current: 'investigate', loaded: true, api: 'recompose' })
     assert.equal(snapshots(res).length, 2)
 
     // Another recompose that ends in the same place must not write a frame.
@@ -100,7 +100,7 @@ test('GET /events streams the initial snapshot and pushes only real state change
     // The recorded preset can move too (the platform's own selection).
     h.state.recorded = 'review'
     h.ctx.emit('agent-preset/selected', 's1', 'review')
-    assert.deepEqual(snapshots(res).at(-1), { ok: true, baseline: 'review', current: 'investigate', loaded: true })
+    assert.deepEqual(snapshots(res).at(-1), { ok: true, baseline: 'review', current: 'investigate', loaded: true, api: 'recompose' })
     assert.equal(snapshots(res).length, 3)
     req.emit('close')
   } finally {
@@ -137,7 +137,7 @@ test('a session missing at connect stays subscribed and turns ready on a later e
 
     h.state.present = true
     h.ctx.emit('tools/change')
-    assert.deepEqual(snapshots(res).at(-1), { ok: true, baseline: 'chat', current: 'chat', loaded: false })
+    assert.deepEqual(snapshots(res).at(-1), { ok: true, baseline: 'chat', current: 'chat', loaded: false, api: 'recompose' })
 
     h.state.present = false
     h.ctx.emit('agent/disposed', { agent: h.agent })

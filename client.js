@@ -221,6 +221,7 @@ window.__ModuleLoader__.load({
       menuTitle: '模式',
       count: '{count} 个模式',
       menuHint: '工具随模式开关，提示词进上下文。',
+      menuHintSelect: 'DSH 0.4.1+ 走 select 并记录选择：首轮开始后预设锁定（agent-preset/locked）。',
       empty: '这个配置里没有可用的模式',
       loading: '加载中…',
       unload: '卸载',
@@ -242,6 +243,7 @@ window.__ModuleLoader__.load({
       menuTitle: 'Modes',
       count: '{count} modes',
       menuHint: 'Tools switch with the mode; the prompt joins the context.',
+      menuHintSelect: 'DSH 0.4.1+ records the choice with select; the preset locks after the first turn starts (agent-preset/locked).',
       empty: 'This composition declares no usable presets',
       loading: 'Loading…',
       unload: 'Unload',
@@ -434,7 +436,7 @@ window.__ModuleLoader__.load({
       const drainingRef = React.useRef(false)
       const timerRef = React.useRef(null)
 
-      const [live, setLive] = React.useState({ status: 'idle', baseline: null, current: null, loaded: false, error: null })
+      const [live, setLive] = React.useState({ status: 'idle', baseline: null, current: null, loaded: false, error: null, api: null })
       const [roster, setRoster] = React.useState({ status: 'idle', rows: [], at: 0, error: null })
       const [open, setOpen] = React.useState(() => openSession !== '' && openSession === sessionId)
       const [box, setBox] = React.useState(null)
@@ -450,6 +452,7 @@ window.__ModuleLoader__.load({
             current: typeof payload.current === 'string' ? payload.current : null,
             loaded: payload.loaded === true,
             error: null,
+            api: typeof payload.api === 'string' ? payload.api : null,
           })
           return
         }
@@ -459,6 +462,7 @@ window.__ModuleLoader__.load({
           current: null,
           loaded: false,
           error: typeof payload?.error === 'string' ? payload.error : 'state was refused',
+          api: null,
         })
       }, [])
 
@@ -661,6 +665,7 @@ window.__ModuleLoader__.load({
             current: typeof payload.current === 'string' ? payload.current : null,
             loaded: payload.loaded === true,
             error: null,
+            api: typeof payload.api === 'string' ? payload.api : null,
           })
         } catch (error) {
           setFailure(error instanceof Error ? error.message : String(error))
@@ -836,7 +841,7 @@ window.__ModuleLoader__.load({
               )
               : null,
           ),
-          h('div', { className: 'drp-hint' }, busy ? t('applying') : t('menuHint')),
+          h('div', { className: 'drp-hint' }, busy ? t('applying') : live.api === 'select' ? t('menuHintSelect') : t('menuHint')),
           failure === null
             ? null
             : h('div', { className: 'drp-error', style: { padding: '4px 8px 8px' } }, t('failed', { reason: failure })),

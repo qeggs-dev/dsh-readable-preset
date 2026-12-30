@@ -40,6 +40,14 @@ import { dirname, join } from 'node:path'
 
 import { scopedToolNames } from './lib/tool-names.js'
 import { createStateHub, stateEventFrame } from './lib/state-hub.js'
+import {
+  PRESET_API_RECOMPOSE,
+  PRESET_API_SELECT,
+  detectPresetApi,
+  isPresetLocked,
+  isPresetNotFound,
+  switchAgentPreset,
+} from './lib/preset-api.js'
 
 /** Cordis plugin name. */
 export const name = 'readable-preset'
@@ -330,6 +338,17 @@ async function deliverPrompt(ctx, agent, document) {
  * @returns its recorded preset id, or undefined for a preset-free composition.
  */
 function recordedPreset(ctx, agent) {
+  // Both registry generations expose the owning domain reader; it already reads
+  // the agentPreset projection (and, on 0.4.1+, canonicalises legacy aliases).
+  try {
+    if (typeof ctx.agentPresets?.presetForSession === 'function') {
+      const value = ctx.agentPresets.presetForSession(agent.session)
+      if (value === null) return undefined
+      if (typeof value === 'string' && value.length > 0) return value
+    }
+  } catch {
+    // Fall through to the projection face the older registry exposed directly.
+  }
   try {
     const value = ctx.sessionProjections.stateOf(agent.session, 'agentPreset')
     if (value === null) return undefined
@@ -529,18 +548,53 @@ function liveState(ctx, agent) {
     baseline,
     current,
     loaded: baseline !== null && current !== null && current !== baseline,
+    api: detectPresetApi(ctx.agentPresets),
   }
+}
+
+/**
+ * Turn a preset-switch rejection into a message a model or the UI can act on.
+ *
+ * DSH 0.4.1 replaced the runtime-only recompose with a recorded selection:
+ * agentPresets.select() throws agent-preset/locked once a turn has started
+ * under the recorded preset (or while one runs). That restriction is the
+ * platform contract, not a transient failure; say so plainly instead of
+ * retrying.
+ *
+ * @param {unknown} error - the value select() rejected with.
+ * @param {string} id - the preset identity requested.
+ * @returns {Error} an error carrying the actionable message.
+ */
+function presetSwitchError(error, id) {
+  if (isPresetLocked(error)) {
+    return new Error(
+      `Cannot switch this session to agent preset "${id}": DSH refused with agent-preset/locked. On DSH 0.4.1+ a ` +
+        'preset selection is recorded in the session log (agent-preset/selected) and is allowed only before the ' +
+        'first turn starts under the recorded preset, and never while a turn is running. This DSH version no longer ' +
+        'has the runtime-overlay switch of older versions. Start a new session with the desired preset instead.',
+    )
+  }
+  if (isPresetNotFound(error)) return new Error(`Unknown agent preset "${id}": ${reasonOf(error)}`)
+  return error instanceof Error ? error : new Error(String(error))
 }
 
 /**
  * Switch one live session onto another preset revision.
  *
- * `recompose` is the registry's own rebind path; the shipped selection surface
- * guards it behind a blank-session check because a mid-conversation swap
- * changes the system prompt. That guard is the point of this package, so it is
- * bypassed here deliberately: the agent loop already announces tools that
- * appear and disappear between steps, and the persona is delivered again in
- * the tool result.
+ * Two public registry generations exist:
+ *
+ * - DSH <= 0.4.0 exposes `recompose(ctx, id)`: a runtime-only rebind that
+ *   records nothing. This package uses it deliberately as a runtime overlay —
+ *   the session's recorded preset stays what it was, and the loaded preset is
+ *   re-applied when the session is created again.
+ * - DSH 0.4.1 removed `recompose`. Its public replacement, `select(agent, id)`,
+ *   records `agent-preset/selected` and refuses with `agent-preset/locked`
+ *   once a turn has started under the recorded preset (or while one runs).
+ *   On that runtime a load is a main-preset selection that works only before
+ *   the first turn; the refusal is surfaced as-is (see {@link presetSwitchError}).
+ *
+ * `switchAgentPreset` owns the version probe so the rest of the function has
+ * one code path.
  *
  * @param ctx - Host context with the preset registry.
  * @param agent - the target agent.
@@ -559,21 +613,35 @@ async function loadPreset(ctx, agent, id) {
   if (resolved.broken !== undefined) {
     throw new Error(`Agent preset "${id}" cannot run: ${resolved.broken}`)
   }
+  // Resolve aliases (DSH 0.4.1 maps the removed built-in "cordis" to "standard").
+  const targetId = typeof resolved.id === 'string' && resolved.id.length > 0 ? resolved.id : id
+  const api = detectPresetApi(ctx.agentPresets)
   const previous = runningPreset(ctx, agent) ?? null
-  const changed = previous !== id
-  const document = await ctx.agentPresets.readDocument(id)
-  if (changed) await ctx.agentPresets.recompose(agent.ctx, id)
-  const remembered = changed ? rememberOverlay(agent.id, id) : { ok: true, already: true }
+  const recorded = recordedPreset(ctx, agent) ?? null
+  const changed = previous !== targetId || (api === PRESET_API_SELECT && recorded !== targetId)
+  const document = await ctx.agentPresets.readDocument(targetId)
+  if (changed) {
+    try {
+      await switchAgentPreset(ctx.agentPresets, agent, targetId)
+    } catch (error) {
+      throw presetSwitchError(error, targetId)
+    }
+  }
+  // Only the runtime-overlay path needs the plugin's durable record: a
+  // recorded select survives in the session log by itself.
+  const remembered = api === PRESET_API_RECOMPOSE
+    ? changed ? rememberOverlay(agent.id, targetId) : { ok: true, already: true }
+    : { ok: true }
   let tools = []
   try {
-    tools = await presetTools(ctx, id)
+    tools = await presetTools(ctx, targetId)
   } catch (error) {
     tools = [`(tool list unavailable: ${reasonOf(error)})`]
   }
   const injection = changed
     ? await deliverPrompt(ctx, agent, document)
     : { ok: false, reason: 'the preset was already running, so nothing was injected' }
-  return { changed, previous, document, tools, injection, remembered }
+  return { changed, previous, document, tools, injection, remembered, api }
 }
 
 /**
@@ -589,6 +657,14 @@ async function loadPreset(ctx, agent, id) {
  *   overlay record was dropped.
  */
 async function unloadPreset(ctx, agent) {
+  if (detectPresetApi(ctx.agentPresets) === PRESET_API_SELECT) {
+    throw new Error(
+      'unload_agent_preset is not available on DSH 0.4.1+: the preset registry removed the runtime-overlay switch. ' +
+        "A preset chosen with load_agent_preset is recorded as the session's own preset (agent-preset/selected), so " +
+        'there is no temporary overlay to remove. Before the first turn you can select a different preset with ' +
+        'load_agent_preset; once a turn has started under a recorded preset, the selection is locked by the registry.',
+    )
+  }
   const baseline = recordedPreset(ctx, agent)
   if (baseline === undefined) {
     throw new Error(
@@ -600,7 +676,7 @@ async function unloadPreset(ctx, agent) {
   if (current === baseline) {
     return { changed: false, baseline, current, forgotten: forgetOverlay(agent.id) }
   }
-  await ctx.agentPresets.recompose(agent.ctx, baseline)
+  await switchAgentPreset(ctx.agentPresets, agent, baseline)
   const forgotten = forgetOverlay(agent.id)
   const injection = await deliverUnloadNotice(ctx, agent, current ?? 'the runtime preset', baseline)
   return { changed: true, baseline, current: baseline, forgotten, injection }
@@ -624,6 +700,14 @@ function renderRoster(rows, state) {
         ? `This session started as "${state.baseline}" and currently runs "${state.current}" (a preset loaded at runtime).`
         : `This session currently runs "${state.current}".`,
   )
+  if (state.api === PRESET_API_SELECT) {
+    lines.push(
+      "On this DSH version load_agent_preset uses agentPresets.select(): it records the preset as the session's own " +
+        'main preset (not a runtime overlay). The registry allows it only before the first turn starts under the ' +
+        'recorded preset (and never while a turn runs); after that it rejects with agent-preset/locked. ' +
+        'unload_agent_preset is not available on this version.',
+    )
+  }
   lines.push('')
   for (const row of rows) {
     const tags = []
@@ -640,7 +724,11 @@ function renderRoster(rows, state) {
     lines.push(`  ${row.tools.length > 0 ? row.tools.join(', ') : '(no tools)'}`)
   }
   lines.push('')
-  lines.push('Load one with load_agent_preset; unload the loaded one with unload_agent_preset.')
+  lines.push(
+    state.api === PRESET_API_SELECT
+      ? 'Load one with load_agent_preset (select-based: only before the first turn; afterwards the preset is locked).'
+      : 'Load one with load_agent_preset; unload the loaded one with unload_agent_preset.',
+  )
   return lines.join('\n')
 }
 
@@ -653,7 +741,7 @@ function renderRoster(rows, state) {
  * @returns the report text.
  */
 function renderLoaded(loaded, state) {
-  const { document, tools, previous, changed, injection, remembered } = loaded
+  const { document, tools, previous, changed, injection, remembered, api } = loaded
   const name = document.name ?? document.agentPreset
   const lines = []
   lines.push(
@@ -672,17 +760,27 @@ function renderLoaded(loaded, state) {
           'message and enters your context at the next step; that copy is the one to follow.'
       : `No persona prompt was injected as context: ${injection.reason}. The declaration below still carries it.`,
   )
-  lines.push(
-    remembered.ok
-      ? 'The load is remembered by this plugin and re-applied when the session is created again, so a restart keeps ' +
-          'this mode. The session\'s own preset is untouched: this is an overlay, and the session label still reports ' +
-          'the preset the session records.'
-      : `The load is live but could not be remembered (${remembered.reason}); a restart returns to the session preset.`,
-  )
-  if (state.baseline !== null) {
-    lines.push(`This session started as "${state.baseline}"; unload_agent_preset returns to it.`)
+  if (api === PRESET_API_SELECT) {
+    lines.push(
+      'On this DSH version the switch went through agentPresets.select(): the session records this preset as its own ' +
+        '(agent-preset/selected), so this is a main-preset selection rather than a runtime overlay and ' +
+        'unload_agent_preset has nothing to restore. The registry allows another selection only before the first turn ' +
+        'starts under the recorded preset, and never while a turn is running; after that it is locked with ' +
+        'agent-preset/locked.',
+    )
   } else {
-    lines.push('This session started without a recorded preset, so unload_agent_preset cannot restore one.')
+    lines.push(
+      remembered.ok
+        ? 'The load is remembered by this plugin and re-applied when the session is created again, so a restart keeps ' +
+            "this mode. The session's own preset is untouched: this is an overlay, and the session label still reports " +
+            'the preset the session records.'
+        : `The load is live but could not be remembered (${remembered.reason}); a restart returns to the session preset.`,
+    )
+    if (state.baseline !== null) {
+      lines.push(`This session started as "${state.baseline}"; unload_agent_preset returns to it.`)
+    } else {
+      lines.push('This session started without a recorded preset, so unload_agent_preset cannot restore one.')
+    }
   }
   lines.push('')
   lines.push(
@@ -695,7 +793,6 @@ function renderLoaded(loaded, state) {
   lines.push('</agent-preset>')
   return lines.join('\n')
 }
-
 /** Send one JSON response. */
 function sendJson(res, status, payload) {
   res.writeHead(status, {
@@ -732,6 +829,7 @@ function readBody(req) {
  */
 export function apply(ctx) {
   const token = randomUUID()
+  const presetApi = detectPresetApi(ctx.agentPresets)
   const origin = (() => {
     try {
       return ctx.webServer.getOrigin()
@@ -754,8 +852,9 @@ export function apply(ctx) {
     return { ok: true, ...liveState(ctx, agent) }
   })
 
-  // `tools/change` is emitted by the preset registry after every recompose,
-  // whoever called it (our tools, the HTTP apply route, a platform switch).
+  // `tools/change` is emitted by the preset registry after every preset rebind
+  // (recompose on <=0.4.0, select on 0.4.1+), whoever called it: our tools, the
+  // HTTP apply route, or the platform's own picker.
   ctx.effect(() => ctx.on('tools/change', () => hub.publish()), 'readable-preset: push state on tools/change')
   ctx.effect(() => ctx.on('agent-preset/selected', (sessionId) => hub.publish(sessionId)), 'readable-preset: push state on preset selection')
   ctx.effect(() => ctx.on('agent/disposed', ({ agent }) => hub.publish(agent?.id)), 'readable-preset: push state on agent disposal')
@@ -771,20 +870,31 @@ export function apply(ctx) {
     try {
       const wanted = overlayStore().get(agent.id)
       if (wanted === undefined) return
+      if (presetApi === PRESET_API_SELECT) {
+        // DSH 0.4.1+ records the preset in the session log and has no runtime
+        // overlay API; a record left by the old runtime cannot be honoured.
+        forgetOverlay(agent.id)
+        ctx.logger?.warn?.(
+          `readable-preset: dropped the legacy runtime-overlay record for "${agent.id}": this DSH version records preset ` +
+            'selection in the session log and no longer supports a runtime overlay.',
+        )
+        return
+      }
       if (recordedPreset(ctx, agent) === wanted) {
         forgetOverlay(agent.id)
         return
       }
-      await ctx.agentPresets.recompose(agent.ctx, wanted)
+      await switchAgentPreset(ctx.agentPresets, agent, wanted)
     } catch (error) {
       try {
         forgetOverlay(agent.id)
       } catch {
-        // Best effort: the failing recompose is the reported problem.
+        // Best effort: the failing rebind is the reported problem.
       }
       ctx.logger?.warn?.(`readable-preset: could not re-apply the overlay for "${agent.id}": ${reasonOf(error)}`)
+    } finally {
+      hub.publish(agent.id)
     }
-    hub.publish(agent.id)
   }), 'readable-preset: re-apply overlay')
 
   ctx.effect(() => ctx.tools.register({
@@ -792,7 +902,10 @@ export function apply(ctx) {
     description:
       'List every AgentPreset declared in this profile together with the tools each one composes, its description, ' +
       'whether it is the default, and whether it currently runs in this session. This tool is global, so it works ' +
-      'even when the session has no other tools. Use it before load_agent_preset to pick a mode by what it can do.',
+      'even when the session has no other tools. Use it before load_agent_preset to pick a mode by what it can do. ' +
+      (presetApi === PRESET_API_SELECT
+        ? 'On this DSH version selecting a preset is recorded in the session log and is allowed only before the first turn starts under the recorded preset (agent-preset/locked after that).'
+        : ''),
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -828,10 +941,11 @@ export function apply(ctx) {
       'persona prompt and plugin rows — is returned as this tool\'s result, its persona prompt is also spliced into ' +
       'this session as a context message, and the session\'s composition switches to that preset immediately. Tools ' +
       'the preset composes are enabled, tools it lacks are turned off, and its persona leads the system prompt from ' +
-      'the next step. The load is a runtime overlay: the session\'s own preset is not rewritten, and this plugin ' +
-      're-applies the load when the session is created again, so a restart keeps this mode. This is a real mode ' +
-      'switch, not a suggestion. Unknown or broken presets fail with the reason. ' +
-      'Use unload_agent_preset to return to the preset the session records.',
+      'the next step. ' +
+      (presetApi === PRESET_API_SELECT
+        ? 'On this DSH version the switch calls agentPresets.select(): the session records this preset as its own main preset (not a runtime overlay), and the registry refuses with agent-preset/locked once a turn has started under the recorded preset or while a turn is running. That refusal is final for this session: start a new session with the desired preset instead. unload_agent_preset is not available on this DSH version. '
+        : 'The load is a runtime overlay: the session\'s own preset is not rewritten, and this plugin re-applies the load when the session is created again, so a restart keeps this mode. Use unload_agent_preset to return to the preset the session records. ') +
+      'This is a real mode switch, not a suggestion. Unknown or broken presets fail with the reason.',
     parameters: {
       type: 'object',
       additionalProperties: false,
@@ -874,12 +988,14 @@ export function apply(ctx) {
   ctx.effect(() => ctx.tools.register({
     name: 'unload_agent_preset',
     description:
-      'Restore the preset this session records as its own, removing whatever preset was loaded at runtime. The tool set ' +
-      'and the system prompt persona go back to the recorded mode, and the overlay record is dropped so a restart will ' +
-      'not re-apply the load. A context message announcing the unload is spliced into this session, carrying the ' +
-      "restored preset's persona prompt when it declares one, so the mode that was just removed stops framing you. " +
-      'The loaded prompt itself stays in the conversation as history. Fails when this session records no preset or ' +
-      'when nothing is loaded.',
+      presetApi === PRESET_API_SELECT
+        ? 'Not available on DSH 0.4.1+: this registry generation removed the runtime-overlay switch. A preset chosen with load_agent_preset is recorded as the session\'s own preset (agent-preset/selected), so there is no temporary overlay to unload. Select another preset with load_agent_preset before the first turn, or start a new session.'
+        : 'Restore the preset this session records as its own, removing whatever preset was loaded at runtime. The tool set ' +
+          'and the system prompt persona go back to the recorded mode, and the overlay record is dropped so a restart will ' +
+          'not re-apply the load. A context message announcing the unload is spliced into this session, carrying the ' +
+          "restored preset's persona prompt when it declares one, so the mode that was just removed stops framing you. " +
+          'The loaded prompt itself stays in the conversation as history. Fails when this session records no preset or ' +
+          'when nothing is loaded.',
     parameters: {
       type: 'object',
       additionalProperties: false,

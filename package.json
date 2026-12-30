@@ -1,12 +1,12 @@
 {
   "name": "@local/dsh-readable-preset",
-  "version": "1.4.3",
+  "version": "1.5.0",
   "private": true,
   "type": "module",
   "author": "Qeggs",
   "license": "MIT",
   "keywords": ["dsh", "dsh-plugin", "agent-preset", "preset", "persona", "mode-switch"],
-  "description": "Read, load, and unload AgentPresets from a running session: three model tools plus a mode switch beside the session's preset label. Loading splices the preset's persona prompt into the session as context and is remembered as a runtime overlay, so the mode survives a restart without rewriting the session's own preset.",
+  "description": "Read, load, and unload AgentPresets from a running session: three model tools plus a mode switch beside the session's preset label. Uses the registry's public preset API: recorded select on DSH 0.4.1+ (locked after the first turn) and the runtime recompose overlay on older versions. Loading splices the preset's persona prompt into the session as context.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

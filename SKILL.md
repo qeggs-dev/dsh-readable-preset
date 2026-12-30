@@ -13,13 +13,15 @@ plugin_manager install_bundle  target = <本仓库目录>
 
 行 id 必须是 `readable-preset`；装完重启 DSH（Host 半在宿主进程里被缓存）。
 
-## 2. 验收
+## 2. 验收（DSH ≤ 0.4.0 的覆盖层行为）
 
 1. 打开任意会话，标题栏 AgentPreset 标签右侧出现 `+`（没有加载模式时只有 `+`）。
 2. 点 `+`，浮层列出全部预设与各自工具数；点一项后出现模式胶囊，工具集与 persona 随之切换。
 3. 让模型调用 `list_agent_presets`，结果里能看到「started as X … currently runs Y」。
 4. 点胶囊卸载，回到会话记录的预设；会话标题栏的 AgentPreset 标签**全程不变**。
 5. 重启 DSH 后，先前加载的模式应当仍然生效（覆盖层记录在 `$DSH_HOME/plugin-data/dsh-readable-preset.json`）。
+
+> **DSH 0.4.1+**：`recompose` 已移除。load 走 `agentPresets.select`，把选择**记入 `agent-preset/selected`**（会话标签随它变）；只在会话首轮开始前允许，之后 `agent-preset/locked` 拒绝。没有胶囊、`unload_agent_preset` 不可用；重启按会话日志的记录（不是插件覆盖层）跑。验收改为：首轮前 load 成功、已开始会话被 locked 拒绝并得到说明。
 
 ## 3. 失败排查
 

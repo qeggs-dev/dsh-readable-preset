@@ -3,8 +3,8 @@ import test from 'node:test'
 
 import { createStateHub, normaliseState, stateEventFrame } from '../lib/state-hub.js'
 
-const idle = { ok: true, baseline: 'chat', current: 'chat', loaded: false }
-const loaded = { ok: true, baseline: 'chat', current: 'investigate', loaded: true }
+const idle = { ok: true, baseline: 'chat', current: 'chat', loaded: false, api: 'recompose' }
+const loaded = { ok: true, baseline: 'chat', current: 'investigate', loaded: true, api: 'recompose' }
 
 test('a subscriber gets the snapshot on connect and then only when the value changed', () => {
   let state = idle
@@ -97,12 +97,12 @@ test('a throwing state read becomes an error snapshot instead of escaping', () =
   assert.deepEqual(got, [{ ok: false, error: 'no such agent' }])
 })
 
-test('normaliseState keeps the four-field shape the Client reads', () => {
-  assert.deepEqual(normaliseState({ ok: true, baseline: 'chat', current: 'investigate', loaded: true }), loaded)
-  assert.deepEqual(normaliseState({ ok: true, baseline: 7, current: undefined, loaded: 'yes' }), { ok: true, baseline: null, current: null, loaded: false })
+test('normaliseState keeps the shape the Client reads, including the preset API kind', () => {
+  assert.deepEqual(normaliseState({ ok: true, baseline: 'chat', current: 'investigate', loaded: true, api: 'recompose' }), loaded)
+  assert.deepEqual(normaliseState({ ok: true, baseline: 7, current: undefined, loaded: 'yes' }), { ok: true, baseline: null, current: null, loaded: false, api: null })
   assert.deepEqual(normaliseState({ ok: false, error: 'This session is not loaded' }), { ok: false, error: 'This session is not loaded' })
   assert.deepEqual(normaliseState(null), { ok: false, error: 'state was refused' })
-  assert.deepEqual(normaliseState({ ok: true, baseline: 'x', current: 'x', loaded: false, extra: true }), { ok: true, baseline: 'x', current: 'x', loaded: false })
+  assert.deepEqual(normaliseState({ ok: true, baseline: 'x', current: 'x', loaded: false, extra: true, api: 'select' }), { ok: true, baseline: 'x', current: 'x', loaded: false, api: 'select' })
 })
 
 test('stateEventFrame writes one data line and escapes line breaks', () => {
