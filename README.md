@@ -40,7 +40,7 @@ unload_agent_preset description = "回到原模式"
 
 界面侧：点 `+` 选一个模式即可加载；点胶囊卸载（仅 ≤0.4.0 的运行时覆盖层）。
 
-> DSH 0.4.1+：`load_agent_preset` 走 `select`（记入会话记录的预设，不再是覆盖层），只能在会话首轮前使用；首轮开始后会被 `agent-preset/locked` 拒绝。此时没有胶囊，`unload_agent_preset` 不可用。
+> DSH 0.4.1+：`load_agent_preset` 走 `select`（记入会话记录的预设，不再是覆盖层）。**首轮前真正可用的入口是标题栏菜单**（宿主 `apply`）；模型工具只在轮次内执行，对带记录预设的会话首轮 `turn/start` 时已锁定，调用会收到 `agent-preset/locked` 的可操作拒绝。此时没有胶囊，`unload_agent_preset` 不可用。
 
 ## 文档
 

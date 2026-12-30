@@ -661,8 +661,8 @@ async function unloadPreset(ctx, agent) {
     throw new Error(
       'unload_agent_preset is not available on DSH 0.4.1+: the preset registry removed the runtime-overlay switch. ' +
         "A preset chosen with load_agent_preset is recorded as the session's own preset (agent-preset/selected), so " +
-        'there is no temporary overlay to remove. Before the first turn you can select a different preset with ' +
-        'load_agent_preset; once a turn has started under a recorded preset, the selection is locked by the registry.',
+        'there is no temporary overlay to remove. Before the first turn you can pick a different preset from the ' +
+        'session header menu; once a turn has started under a recorded preset, the selection is locked by the registry.',
     )
   }
   const baseline = recordedPreset(ctx, agent)
@@ -726,7 +726,8 @@ function renderRoster(rows, state) {
   lines.push('')
   lines.push(
     state.api === PRESET_API_SELECT
-      ? 'Load one with load_agent_preset (select-based: only before the first turn; afterwards the preset is locked).'
+      ? 'On this DSH version the session header menu selects a preset before the first turn; model tools run inside a ' +
+          'turn, so a session that records a preset is already locked here (agent-preset/locked).'
       : 'Load one with load_agent_preset; unload the loaded one with unload_agent_preset.',
   )
   return lines.join('\n')
@@ -904,7 +905,7 @@ export function apply(ctx) {
       'whether it is the default, and whether it currently runs in this session. This tool is global, so it works ' +
       'even when the session has no other tools. Use it before load_agent_preset to pick a mode by what it can do. ' +
       (presetApi === PRESET_API_SELECT
-        ? 'On this DSH version selecting a preset is recorded in the session log and is allowed only before the first turn starts under the recorded preset (agent-preset/locked after that).'
+        ? 'On this DSH version selecting a preset is recorded in the session log and is allowed only before the first turn starts under the recorded preset (agent-preset/locked after that). The title-bar menu is the pre-first-turn selection path; model tools run only inside a turn, so a session that records a preset is already locked when one calls load_agent_preset or switch_agent_preset.'
         : ''),
     parameters: {
       type: 'object',
@@ -943,7 +944,7 @@ export function apply(ctx) {
       'the preset composes are enabled, tools it lacks are turned off, and its persona leads the system prompt from ' +
       'the next step. ' +
       (presetApi === PRESET_API_SELECT
-        ? 'On this DSH version the switch calls agentPresets.select(): the session records this preset as its own main preset (not a runtime overlay), and the registry refuses with agent-preset/locked once a turn has started under the recorded preset or while a turn is running. That refusal is final for this session: start a new session with the desired preset instead. unload_agent_preset is not available on this DSH version. '
+        ? 'On this DSH version the switch calls agentPresets.select(): the session records this preset as its own main preset (not a runtime overlay), and the registry refuses with agent-preset/locked once a turn has started under the recorded preset or while a turn is running. A model tool executes inside a turn, so for a session that records a preset this tool is already locked when called; pick the preset from the session header menu before the first turn, or start a new session with the desired preset instead. Only a session that records no preset stays selectable in a turn. That refusal is final for this session. unload_agent_preset is not available on this DSH version. '
         : 'The load is a runtime overlay: the session\'s own preset is not rewritten, and this plugin re-applies the load when the session is created again, so a restart keeps this mode. Use unload_agent_preset to return to the preset the session records. ') +
       'This is a real mode switch, not a suggestion. Unknown or broken presets fail with the reason.',
     parameters: {
@@ -989,7 +990,7 @@ export function apply(ctx) {
     name: 'unload_agent_preset',
     description:
       presetApi === PRESET_API_SELECT
-        ? 'Not available on DSH 0.4.1+: this registry generation removed the runtime-overlay switch. A preset chosen with load_agent_preset is recorded as the session\'s own preset (agent-preset/selected), so there is no temporary overlay to unload. Select another preset with load_agent_preset before the first turn, or start a new session.'
+        ? 'Not available on DSH 0.4.1+: this registry generation removed the runtime-overlay switch. A preset chosen with load_agent_preset is recorded as the session\'s own preset (agent-preset/selected), so there is no temporary overlay to unload. Pick another preset from the session header menu before the first turn, or start a new session.'
         : 'Restore the preset this session records as its own, removing whatever preset was loaded at runtime. The tool set ' +
           'and the system prompt persona go back to the recorded mode, and the overlay record is dropped so a restart will ' +
           'not re-apply the load. A context message announcing the unload is spliced into this session, carrying the ' +

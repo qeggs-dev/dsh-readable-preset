@@ -21,7 +21,7 @@ plugin_manager install_bundle  target = <本仓库目录>
 4. 点胶囊卸载，回到会话记录的预设；会话标题栏的 AgentPreset 标签**全程不变**。
 5. 重启 DSH 后，先前加载的模式应当仍然生效（覆盖层记录在 `$DSH_HOME/plugin-data/dsh-readable-preset.json`）。
 
-> **DSH 0.4.1+**：`recompose` 已移除。load 走 `agentPresets.select`，把选择**记入 `agent-preset/selected`**（会话标签随它变）；只在会话首轮开始前允许，之后 `agent-preset/locked` 拒绝。没有胶囊、`unload_agent_preset` 不可用；重启按会话日志的记录（不是插件覆盖层）跑。验收改为：首轮前 load 成功、已开始会话被 locked 拒绝并得到说明。
+> **DSH 0.4.1+**：`recompose` 已移除。load 走 `agentPresets.select`，把选择**记入 `agent-preset/selected`**（会话标签随它变）；只在会话首轮开始前允许，之后 `agent-preset/locked` 拒绝。没有胶囊、`unload_agent_preset` 不可用；重启按会话日志的记录（不是插件覆盖层）跑。验收改为：空会话在**标题栏菜单**里选预设成功（记录 `agent-preset/selected`、首次请求的工具与 persona 变化）；已开始会话的模型工具调用被 `agent-preset/locked` 拒绝并得到说明。模型工具在轮次内执行，不能作为带记录预设会话的首轮前入口。
 
 ## 3. 失败排查
 

@@ -16,8 +16,9 @@
 - `load_agent_preset` 调用 `ctx.agentPresets.select(agent, id)`。成功后**会话记录的预设就是新预设**（`agent-preset/selected`），`session_info`、会话标签与恢复路径都会认它。它不再是覆盖层。
 - 所以 `loaded`（当前组装 ≠ 记录的预设）在 0.4.1+ 通常为 `false`，界面不会出现「已加载」胶囊；菜单的 active 行显示当前预设。**`unload_agent_preset` 在 0.4.1+ 不可用**：选择已被记录，没有「临时覆盖层」可卸（调用会得到一条说明性错误）。
 - `select` 的锁是平台契约：有轮次正在运行，或已有轮次在记录的预设下启动过 → `agent-preset/locked`。插件把拒绝转成可操作的说明（「这个会话不能再换预设；新开一个会话并选目标预设」），不重试、不绕过。
-- 尚未开始的会话（`agentPresetSelectable` 仍可选，含没有记录预设的会话）可以用 `load_agent_preset` / 菜单选一次或多次；下一次 `turn/start` 后锁定。
-- 平台在 0.4.1 的选取名单里默认隐藏了 `standard`（改名传统模式，`legacyEnabled=false`）与 `minimal`，并把 `cordis` 变成 `standard` 的别名。`list()` 仍返回全部已声明预设；插件用 `resolve()` 返回的规范 `id` 去调用 select（`cordis` → `standard`）。
+- **首轮前可用的入口是标题栏菜单**（客户端 `POST /readable-preset/apply` → 同一个 `loadPreset`）：尚未开始的会话（`selectable === 'recorded'`）可以选一次或多次，下一次 `turn/start` 后锁定。`select` 成功后立即写 `agent-preset/selected` 并推进基线，不用等到下一轮。
+- **模型工具在 0.4.1+ 对带记录预设的会话总是被锁**：`load_agent_preset` / `switch_agent_preset` 只在轮次内执行，此时第一轮已 `turn/start`（`openTurnStartSeq` 非空，或投影已 `started`），`select` 会以 `agent-preset/locked` 拒绝。只有**没有记录预设**的会话按平台规则在轮次中也保持可选（registry 注释），这类会话通常不由常规入口创建。
+- 平台在 0.4.1 的选取名单里默认隐藏了 `standard`（`availability: legacy`，`legacyEnabled=false`）与 `minimal`（`availability: hidden`），并把 `cordis` 变成 `standard` 的别名。`list()` 仍返回全部已声明预设；插件用 `resolve()` 返回的规范 `id` 去调用 select（`cordis` → `standard`）。
 
 ### ≤0.4.0：原来的运行时覆盖层
 
