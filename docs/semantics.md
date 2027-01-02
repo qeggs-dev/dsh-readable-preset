@@ -18,6 +18,8 @@ DSH 0.4.1 起，AgentPreset 是任务级**会话模式**：`agentPresetSelectabl
    - 把步骤 1 捕获的原模式 `guidance` 段用 `agent.ctx.systemPrompt.section()` 以相同 name/order/文本重新挂载（`interpolate:false`），这样隐藏/替换工具不会退休或改写这些系统提示词段；目标工具的 guidance 不出现。
 4. **补发上下文**：`agent.inject(createUserMessage({ content: [text], source: { kind: 'readable-preset', form: 'notice', ... } }))`。内容是能力变化说明 + 目标 persona（`<persona-prompt>`）；它落成 `agent/inbox/spliced`，进入 `next-step` 队列，由下一次 `preStep` 领取，在边界后的下一步进入上下文。
 
+注入时机：`session/event` 的 `step/end` 监听器运行在 Session append 的发布区间内，DSH 的 SessionStore 以 `session append cannot reenter while another append is being published` 拒绝重入 append。因此从步骤边界事件触发的注入经 `queueMicrotask` 延后：微任务在 append 发布结束后立即执行，且排在 agent loop 的 `await step()` 续体之前，所以 persona/撤回说明仍由紧接的下一次 `preStep` 从 `next-step` 队列领取，与工具切换在同一步生效。空闲或两步之间直接到达的请求不在 append 发布中，注入同步执行。
+
 因此：**系统提示词（persona、instructions 与原工具 guidance）逐段保持原样；模型可见的工具声明按名字集合变为目标预设的（同名保留基线实现）；persona 文案作为新内容追加在会话尾部。**
 
 ## 步骤边界

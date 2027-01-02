@@ -41,7 +41,7 @@ node --test --test-isolation=none
 测试只用 `node:test`，不依赖宿主：
 
 - `test/capability.test.js` — 剥离 guidance、persona 插值/提取、工具差集、PTC/PPTC 根拒绝、未知/损坏预设。
-- `test/capability-overlay.test.js` — 宿主集成：空闲/两步之间立即应用时的工具覆盖（同名工具保留基线实现）+ guidance 阴影 + persona 尾部注入 + v2 持久化；步骤运行中排程到 `step/end`、下一步生效；`step/start` 兜底；卸载/平台选模式清除；列表状态文案。
+- `test/capability-overlay.test.js` — 宿主集成：空闲/两步之间立即应用时的工具覆盖（同名工具保留基线实现）+ guidance 阴影 + persona 尾部注入 + v2 持久化；步骤运行中排程到 `step/end`、下一步生效；`step/start` 兜底；`session/event` 发布期间的注入延迟到微任务（测试桩模拟 append 重入保护）；卸载/平台选模式清除；列表状态文案。
 - `test/client-menu.test.js` — Client 渲染：`id（可读名称）` 行、新提示语（步骤边界）、已加载胶囊/标签、待生效提示、SSE 状态驱动。
 - `test/state-hub.test.js` / `test/tool-names.test.js` — SSE hub 与工具名读取。
 

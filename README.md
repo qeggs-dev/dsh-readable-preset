@@ -6,6 +6,7 @@ DSH 0.4.1 起，AgentPreset 是**会话模式**：已开始第一轮的会话记
 - **同名工具保留原实现**：目标预设与会话都提供的工具名（例如两边的 `pwsh`）继续使用基线实现；因为目标定义可能依赖目标预设作用域的私有服务，而 Agent 仍在基线作用域里执行。所以"目标工具集"按**名字集合**对齐：只新增目标独有的工具、移除目标没有的工具；同名工具的行为/描述保持基线。
 - **不碰系统提示词（保住缓存前缀）**：目标工具的 `guidance` 不注册；原模式的工具 `guidance` 段按原文本在 Agent 作用域重新挂载，避免隐藏/替换工具触发 guidance 改写或退休提示。persona / agent-instructions 等系统提示词段完全不动。
 - **补发上下文注入**：目标预设的 persona 提示词通过 `agent.inject()` 作为新的 user 上下文追加到**会话尾部**（`agent/inbox/spliced`）。`inject` 进入 `next-step` 队列，由边界后的下一次 `preStep` 领取，所以 persona 与工具集在**下一步**一起生效；不写系统提示词、不改历史。卸载时追加一条撤回说明。
+- **注入时机**：`step/end` 的 `session/event` 监听器运行在 Session append 的发布区间内，DSH 禁止此时重入 `Session.append`（同步 `agent.inject()` 会抛 `session append cannot reenter while another append is being published`）。所以从步骤边界事件触发的注入排到**微任务**：它在 append 发布结束后、agent loop 下一次 `preStep` 领取队列之前执行，仍由紧接的下一步领取。空闲/两步之间的直接请求同步注入。
 - **记录的模式不变**：会话的 `agentPreset` 记录、平台标签、`session_info` 仍是原模式。覆盖层目标由插件记住（`$DSH_HOME/plugin-data/dsh-readable-preset.json` 的 version 2），`agent/created` 时重放工具覆盖层（persona 已在日志中，不重复注入）。fork / 子会话不继承覆盖层。
 - **只支持原生工具根之间切换**：`run_code` 所在的程序化根（PTC/PPTC）不走此机制；从/到这类模式会得到明确错误并建议新建任务。
 

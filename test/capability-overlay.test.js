@@ -16,7 +16,9 @@ let counter = 0
 /** A minimal Host with a fake Agent, tools registry, prompt registry and preset registry. */
 function createHost() {
   const sessionId = 'sess-capability-' + String(++counter)
-  const state = { recorded: 'standard', boundary: null, step: null }
+  // `appending` mirrors DSH's SessionStore guard: appending to the session
+  // from inside a session/event listener is refused as reentrant publication.
+  const state = { recorded: 'standard', boundary: null, step: null, appending: false }
   const baseDefs = [
     { name: 'read', description: 'base read', execute() {}, guidance: { section: 'tool:read', order: 'TOOL_GUIDANCE', text: 'READ GUIDANCE' } },
     { name: 'bash', description: 'base bash', execute() {}, guidance: { section: 'tool:bash', order: 'TOOL_GUIDANCE', text: 'BASH GUIDANCE' } },
@@ -76,7 +78,10 @@ function createHost() {
     ctx: agentCtx,
     session: { id: sessionId },
     status: 'idle',
-    inject(message) { injections.push(message) },
+    inject(message) {
+      if (state.appending) throw new Error('session append cannot reenter while another append is being published')
+      injections.push(message)
+    },
   }
   const ctx = {
     effect(fn) { const off = fn(); if (typeof off === 'function') this._offs.push(off); return off },
@@ -149,7 +154,18 @@ function createHost() {
     async list() {
       return pluginTools.get('list_agent_presets').execute({ description: 'test list' }, { agent })
     },
-    emit(event, ...args) { for (const handler of handlers.get(event) ?? []) handler(...args) },
+    emit(event, ...args) {
+      if (event !== 'session/event') {
+        for (const handler of handlers.get(event) ?? []) handler(...args)
+        return
+      }
+      state.appending = true
+      try {
+        for (const handler of handlers.get(event) ?? []) handler(...args)
+      } finally {
+        state.appending = false
+      }
+    },
     dispose() { for (const off of this.ctx._offs.splice(0).reverse()) off() },
   }
 }
@@ -240,6 +256,7 @@ test('a change requested inside a running step waits for step/end, then applies 
     // The open turn continues: its next step boundary is step/end, not turn/end.
     h.state.step = 'end'
     h.emit('session/event', h.agent.session, { type: 'step/end', turn: 1, step: 1 })
+    assert.equal(h.injections.length, 0, 'inject is deferred out of the step/end append publication')
     await settle()
     assert.deepEqual([...h.agentRegistered.keys()].sort(), ['edit'])
     assert.deepEqual(h.restrictions, [{ deny: ['bash'] }])
@@ -263,6 +280,7 @@ test('a change requested inside a running step waits for step/end, then applies 
 
     h.state.step = 'end'
     h.emit('session/event', h.agent.session, { type: 'step/end', turn: 1, step: 2 })
+    assert.equal(h.injections.length, 1, 'the previous notice was delivered; the new withdrawal notice is deferred')
     await settle()
     assert.equal(h.agentRegistered.size, 0)
     assert.equal(h.restrictions.length, 0)
@@ -308,6 +326,7 @@ test('step/start is a fallback that still applies a queued plan for a following 
     // If a plan is still queued when another step starts, it is applied then;
     // the already-captured current step keeps its set and the next one sees it.
     h.emit('session/event', h.agent.session, { type: 'step/start', turn: 1, step: 2 })
+    assert.equal(h.injections.length, 0, 'inject is deferred out of the step/start append publication')
     await settle()
     assert.deepEqual([...h.agentRegistered.keys()].sort(), ['edit'])
     assert.equal(h.injections.length, 1)

@@ -21,6 +21,7 @@ plugin_manager install_bundle  target = <本仓库目录>
   - 目标工具的 `guidance` 不注入，原模式的 `guidance` 段按原文保留 → 系统提示词（含工具 guidance）逐段不变，前缀缓存不受 persona/instructions 影响；
   - 目标预设的 persona 提示词作为新的 user 上下文通过 `agent.inject()` 追加到会话尾部（`next-step` 队列）。
 - 工具变更在**步骤边界**应用（每个模型步骤在开始时已捕获工具集）：步骤运行中调用会排到该步结束的 `step/end`（`step/start`、`turn/end` 兜底）；**当前步骤工具集不变，下一步起生效**，不必等整轮结束。persona 上下文也由下一步的 `preStep` 领取，与工具集同时生效。
+- `step/end` 的监听器在 Session append 发布中，DSH 禁止重入 append；因此边界事件里的 `agent.inject()` 排到微任务（append 结束后、下一次 `preStep` 领取之前），persona/撤回说明不会因重入错误丢失。
 - 会话记录的模式、平台标签、`session_info` 不变；覆盖层目标由插件存在 version 2 记录里，`agent/created` 时重放（persona 已在日志中，不重复注入）。fork/子会话不继承。
 - `run_code` 的程序化根（PTC/PPTC）与原生工具根之间不能通过覆盖层相切，调用会得到明确错误并建议新建任务。
 
