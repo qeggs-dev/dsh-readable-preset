@@ -1,12 +1,12 @@
 {
   "name": "@local/dsh-readable-preset",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "private": true,
   "type": "module",
   "author": "Qeggs",
   "license": "MIT",
   "keywords": ["dsh", "dsh-plugin", "agent-preset", "preset", "capability", "overlay", "tools", "session-mode"],
-  "description": "Loads an AgentPreset as a turn-boundary capability overlay on a live session: the target preset's tools replace the session's tool set while the system prompt and its tool guidance stay untouched, and the target's persona prompt is appended to the conversation tail as new context. Includes list/load/unload model tools and a header mode menu.",
+  "description": "Loads an AgentPreset as a step-boundary capability overlay on a live session: the target preset's tools replace the session's tool set from the next model step while the system prompt and its tool guidance stay untouched (a name the session already offers keeps its base implementation), and the target's persona prompt is appended to the conversation tail as new context. Includes list/load/unload model tools and a header mode menu.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",

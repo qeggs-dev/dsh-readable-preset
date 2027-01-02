@@ -16,7 +16,7 @@ let counter = 0
 /** A minimal Host with a fake Agent, tools registry, prompt registry and preset registry. */
 function createHost() {
   const sessionId = 'sess-capability-' + String(++counter)
-  const state = { recorded: 'standard', boundary: null }
+  const state = { recorded: 'standard', boundary: null, step: null }
   const baseDefs = [
     { name: 'read', description: 'base read', execute() {}, guidance: { section: 'tool:read', order: 'TOOL_GUIDANCE', text: 'READ GUIDANCE' } },
     { name: 'bash', description: 'base bash', execute() {}, guidance: { section: 'tool:bash', order: 'TOOL_GUIDANCE', text: 'BASH GUIDANCE' } },
@@ -92,7 +92,10 @@ function createHost() {
       get: (id) => (id === sessionId ? agent : undefined),
       turnBoundaryOf: (session) => {
         assert.equal(session, agent.session)
-        return { openTurnStartSeq: state.boundary }
+        return {
+          openTurnStartSeq: state.boundary,
+          lastStepBoundary: state.step === null ? null : { kind: state.step, seq: 99 },
+        }
       },
     },
     agentPresets: {
@@ -159,23 +162,26 @@ function overlaySessions() {
   return parsed.version === 2 ? parsed.sessions : {}
 }
 
-test('loading at a turn boundary overlays tools only, keeps guidance sections, and appends the persona to the tail', async () => {
+test('loading between steps overlays tools only, keeps guidance sections, and appends the persona to the tail', async () => {
   const h = createHost()
   try {
     assert.deepEqual([...h.pluginTools.keys()].sort(), ['list_agent_presets', 'load_agent_preset', 'unload_agent_preset'])
 
     const result = await h.load('minimal')
     assert.equal(h.state.boundary, null)
-    assert.match(result.text, /applied at this turn boundary/)
+    assert.match(result.text, /applied at this step boundary/)
     assert.match(result.text, /Tools added \(1\): edit/)
     assert.match(result.text, /Tools removed \(1\): bash/)
     assert.match(result.text, /tools-only overlay/)
     assert.match(result.text, /<agent-preset id="minimal"/)
 
-    // Target tool definitions are registered without their guidance; the base
+    // Only a tool the base mode does not already offer is registered, without
+    // its guidance. The colliding name 'read' keeps the base implementation:
+    // the target preset's definition can depend on services scoped to the
+    // target preset, which the Agent's base scope does not mount. The base
     // mode's tools that the target lacks are hidden through restrict.
-    assert.deepEqual([...h.agentRegistered.keys()].sort(), ['edit', 'read'])
-    assert.equal(h.agentRegistered.get('read').description, 'target read')
+    assert.deepEqual([...h.agentRegistered.keys()].sort(), ['edit'])
+    assert.equal(h.agentRegistered.get('edit').description, 'target edit')
     assert.equal('guidance' in h.agentRegistered.get('edit'), false)
     assert.deepEqual(h.restrictions, [{ deny: ['bash'] }])
 
@@ -206,56 +212,106 @@ test('loading at a turn boundary overlays tools only, keeps guidance sections, a
     assert.match(listed.text, /overlaid with the capabilities of "minimal"/)
     assert.match(listed.text, /- minimal — minimal \[loaded\]: 2 tools/)
     assert.match(listed.text, /- standard — standard \[default, recorded\]: 2 tools/)
-    assert.match(listed.text, /tools-only overlay at a turn boundary/)
+    assert.match(listed.text, /tools-only overlay at a step boundary/)
   } finally {
     h.dispose()
   }
 })
 
-test('a change requested during a turn waits for the boundary, then applies tools and appends context', async () => {
+test('a change requested inside a running step waits for step/end, then applies before the next step', async () => {
   const h = createHost()
   try {
+    // An open turn whose latest step boundary is a start: a model step is
+    // running and already captured its tool set.
     h.state.boundary = 5
+    h.state.step = 'start'
     h.agent.status = 'running'
     const scheduled = await h.load('minimal')
-    assert.match(scheduled.text, /scheduled for the next turn boundary/)
-    assert.equal(h.agentRegistered.size, 0, 'no tool is changed inside the running turn')
+    assert.match(scheduled.text, /scheduled for the next step boundary \(the current step keeps its current tool set\)/)
+    assert.equal(h.agentRegistered.size, 0, 'no tool is changed inside the running step')
     assert.equal(h.restrictions.length, 0)
     assert.equal(h.shadows.length, 0)
-    assert.equal(h.injections.length, 0, 'the persona is not appended inside the running turn')
+    assert.equal(h.injections.length, 0, 'the persona is not appended inside the running step')
     assert.equal(overlaySessions()[h.sessionId], undefined)
     const pendingList = await h.list()
-    assert.match(pendingList.text, /pending request will overlay the capabilities of "minimal"/)
+    assert.match(pendingList.text, /pending request will overlay the capabilities of "minimal" at the next step boundary/)
+    assert.match(pendingList.text, /step takes effect at the end of that step, so the very next step/)
 
-    h.emit('session/event', h.agent.session, { type: 'turn/end' })
+    // The open turn continues: its next step boundary is step/end, not turn/end.
+    h.state.step = 'end'
+    h.emit('session/event', h.agent.session, { type: 'step/end', turn: 1, step: 1 })
     await settle()
-    assert.deepEqual([...h.agentRegistered.keys()].sort(), ['edit', 'read'])
+    assert.deepEqual([...h.agentRegistered.keys()].sort(), ['edit'])
     assert.deepEqual(h.restrictions, [{ deny: ['bash'] }])
     assert.equal(h.shadows.length, 2)
     assert.equal(h.injections.length, 1)
+    assert.match(h.injections[0].content[0].text, /At this step boundary, the capability set of Agent preset "minimal"/)
     assert.match(h.injections[0].content[0].text, /MINIMAL PERSONA DEMO/)
     assert.equal(overlaySessions()[h.sessionId], 'minimal')
 
-    // A new running turn: unload is scheduled and applied only at its boundary.
-    h.state.boundary = 7
+    // The next step of the SAME turn is already running: unload is scheduled
+    // and applied only at that step's end, not at the end of the turn.
+    h.state.boundary = 5
+    h.state.step = 'start'
     const unload = await h.unload()
-    assert.match(unload.text, /will be removed at the next turn boundary/)
-    assert.equal(h.agentRegistered.size, 2, 'the overlay is still applied during the running turn')
+    assert.match(unload.text, /will be removed at the next step boundary \(the current step keeps its current tool set\)/)
+    assert.equal(h.agentRegistered.size, 1, 'the overlay is still applied during the running step')
     assert.equal(h.restrictions.length, 1)
     assert.equal(h.injections.length, 1)
     const pendingUnload = await h.list()
-    assert.match(pendingUnload.text, /pending request will remove the capability overlay/)
+    assert.match(pendingUnload.text, /pending request will remove the capability overlay at the next step boundary/)
 
-    h.emit('session/event', h.agent.session, { type: 'turn/end' })
+    h.state.step = 'end'
+    h.emit('session/event', h.agent.session, { type: 'step/end', turn: 1, step: 2 })
     await settle()
     assert.equal(h.agentRegistered.size, 0)
     assert.equal(h.restrictions.length, 0)
     assert.equal(h.shadows.length, 0)
     assert.equal(h.injections.length, 2)
-    assert.match(h.injections[1].content[0].text, /capability overlay from Agent preset "minimal" was removed/)
+    assert.match(h.injections[1].content[0].text, /At this step boundary, the capability overlay from Agent preset "minimal" was removed/)
     assert.match(h.injections[1].content[0].text, /system prompt were never changed/)
     assert.equal(overlaySessions()[h.sessionId], undefined)
     assert.equal(h.leases.filter((entry) => entry.id === 'minimal' && !entry.disposed).length, 0)
+  } finally {
+    h.dispose()
+  }
+})
+
+test('a request arriving between two steps of a running turn applies immediately for the next step', async () => {
+  const h = createHost()
+  try {
+    // The turn is still open, but its latest step boundary is an end: the
+    // next pre-step has not captured its tool set yet.
+    h.state.boundary = 5
+    h.state.step = 'end'
+    h.agent.status = 'running'
+    const result = await h.load('minimal')
+    assert.match(result.text, /applied at this step boundary/)
+    assert.deepEqual([...h.agentRegistered.keys()].sort(), ['edit'])
+    assert.equal(h.injections.length, 1)
+    assert.equal(overlaySessions()[h.sessionId], 'minimal')
+  } finally {
+    h.dispose()
+  }
+})
+
+test('step/start is a fallback that still applies a queued plan for a following step', async () => {
+  const h = createHost()
+  try {
+    h.state.boundary = 5
+    h.state.step = 'start'
+    h.agent.status = 'running'
+    const scheduled = await h.load('minimal')
+    assert.match(scheduled.text, /scheduled for the next step boundary/)
+    assert.equal(h.agentRegistered.size, 0)
+
+    // If a plan is still queued when another step starts, it is applied then;
+    // the already-captured current step keeps its set and the next one sees it.
+    h.emit('session/event', h.agent.session, { type: 'step/start', turn: 1, step: 2 })
+    await settle()
+    assert.deepEqual([...h.agentRegistered.keys()].sort(), ['edit'])
+    assert.equal(h.injections.length, 1)
+    assert.equal(overlaySessions()[h.sessionId], 'minimal')
   } finally {
     h.dispose()
   }
@@ -265,7 +321,7 @@ test('a platform preset selection supersedes an applied capability overlay', asy
   const h = createHost()
   try {
     await h.load('minimal')
-    assert.equal(h.agentRegistered.size, 2)
+    assert.equal(h.agentRegistered.size, 1)
     assert.equal(overlaySessions()[h.sessionId], 'minimal')
     assert.equal(h.injections.length, 1)
 
@@ -286,10 +342,10 @@ test('loading the recorded mode while an overlay is applied removes the overlay 
   const h = createHost()
   try {
     await h.load('minimal')
-    assert.equal(h.agentRegistered.size, 2)
+    assert.equal(h.agentRegistered.size, 1)
     const result = await h.load('standard')
     assert.match(result.text, /Overlaid capabilities from Agent preset "minimal"|capabilities from "minimal"/)
-    assert.match(result.text, /removed at this turn boundary/)
+    assert.match(result.text, /removed at this step boundary/)
     assert.equal(h.agentRegistered.size, 0)
     assert.equal(h.restrictions.length, 0)
     assert.equal(h.shadows.length, 0)

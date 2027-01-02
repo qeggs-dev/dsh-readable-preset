@@ -7,11 +7,13 @@
  * tools-only capability overlay:
  *
  * - The target preset's tool set replaces the session's tool set at the next
- *   TURN BOUNDARY (never inside a running turn). The Agent's own scope receives
- *   the target tool definitions and hides the base mode's tools the target
- *   lacks; the base mode's tool-guidance prompt sections are kept verbatim and
- *   the target tools' guidance is not injected, so the system prompt stays
- *   byte-for-byte the base mode's.
+ *   STEP BOUNDARY (between model steps; never inside a running step, whose
+ *   tool set was already captured). The Agent's own scope receives the target
+ *   preset's own tool definitions (a name the base mode already offers keeps
+ *   the base implementation, which is bound to the Agent's base scope) and
+ *   hides the base mode's tools the target lacks; the base mode's tool-guidance
+ *   prompt sections are kept verbatim and the target tools' guidance is not
+ *   injected, so the system prompt stays byte-for-byte the base mode's.
  * - The target preset's persona prompt is appended to the conversation TAIL as
  *   a new user context message (agent.inject), not spliced into the system
  *   prompt. Prefix caching stays intact.
@@ -308,20 +310,25 @@ function liveState(ctx, agent, runtime) {
 }
 
 /**
- * Whether a capability change may be applied now (no turn is open).
+ * Whether a capability change may be applied right now: between model steps.
  *
- * The boundary is the absence of an open turn. Tool steps capture the tool set
- * at each model step, so applying between turns means the next turn's first
- * step captures the new set, while the running turn keeps its own.
+ * The agent loop captures the tool set when a step starts (`ToolStep.capture`
+ * in its pre-step). A change is therefore safe while no turn is open, or
+ * between two steps of a running turn — the latest step boundary is an end.
+ * Inside a running step (latest boundary is a start) it must wait for
+ * `step/end`.
  *
  * @param ctx - Host context with the agents service.
  * @param agent - the target agent.
- * @returns true when no turn is running.
+ * @returns true when the next model step can already capture the new set.
  */
 function atBoundary(ctx, agent) {
   try {
     const boundary = ctx.agents?.turnBoundaryOf?.(agent.session)
-    if (boundary !== undefined && boundary !== null) return boundary.openTurnStartSeq === null
+    if (boundary !== undefined && boundary !== null) {
+      if (boundary.openTurnStartSeq === null) return true
+      return boundary.lastStepBoundary?.kind === 'end'
+    }
   } catch {
     // Fall back to the lifecycle status.
   }
@@ -335,7 +342,7 @@ function nameList(names, limit = 40) {
 }
 
 /**
- * Render the context message appended at the turn boundary after a capability
+ * Render the context message appended at the step boundary after a capability
  * overlay is applied. It never claims the system prompt changed.
  *
  * @param overlay - applied overlay.
@@ -346,8 +353,8 @@ function renderPromptNotice(overlay, diff) {
   const name = overlay.document?.name ?? overlay.targetId
   const lines = []
   lines.push(
-    `[${NOTICE_KIND}] At this turn boundary, the capability set of Agent preset "${overlay.targetId}" (${name}) was ` +
-      'loaded into this session: its tool set now replaces the session\'s previous tool set for the following turns. ' +
+    `[${NOTICE_KIND}] At this step boundary, the capability set of Agent preset "${overlay.targetId}" (${name}) was ` +
+      'loaded into this session: its tool set replaces the session\'s previous tool set from this step on. ' +
       'The session\'s recorded mode and its system prompt (persona and tool guidance) were NOT changed — only the ' +
       'tool declarations changed, so the cached prompt prefix stays intact.',
   )
@@ -382,7 +389,7 @@ function renderPromptNotice(overlay, diff) {
  */
 function renderUnloadNotice(targetId, baseId) {
   return [
-    `[${NOTICE_KIND}] At this turn boundary, the capability overlay from Agent preset "${targetId}" was removed: the ` +
+    `[${NOTICE_KIND}] At this step boundary, the capability overlay from Agent preset "${targetId}" was removed: the ` +
       `session's own mode "${baseId}" tool set is active again. The session's recorded mode and its system prompt ` +
       'were never changed. The persona framing delivered earlier as context is withdrawn; follow the session\'s own ' +
       'mode from now on.',
@@ -405,13 +412,14 @@ function renderLoaded(result, state) {
   const name = document.name ?? plan.targetId
   const diff = result.diff ?? { added: [], removed: [] }
   const when = result.status === 'applied'
-    ? 'applied at this turn boundary'
-    : 'scheduled for the next turn boundary (the current turn keeps its current tool set)'
+    ? 'applied at this step boundary'
+    : 'scheduled for the next step boundary (the current step keeps its current tool set)'
   const lines = []
   lines.push(`Agent preset "${plan.targetId}" — ${name}: its capability set was ${when}.`)
   lines.push(
-    'This is a tools-only overlay: the target preset\'s tools replace this session\'s tool set for following turns, ' +
-      'while the session\'s recorded mode and its system prompt (persona and tool guidance) stay unchanged.',
+    'This is a tools-only overlay: the target preset\'s tools replace this session\'s tool set from the next step on, ' +
+      'while the session\'s recorded mode and its system prompt (persona and tool guidance) stay unchanged. A tool name ' +
+      'the session already offers keeps its current (base-mode) implementation.',
   )
   lines.push(`Tools added (${String(diff.added.length)}): ${diff.added.length > 0 ? diff.added.join(', ') : '(none)'}`)
   lines.push(`Tools removed (${String(diff.removed.length)}): ${diff.removed.length > 0 ? diff.removed.join(', ') : '(none)'}`)
@@ -468,13 +476,14 @@ function renderRoster(rows, state) {
     lines.push(`This session's mode is "${state.current ?? base}". Its tool set is the mode's own.`)
   }
   if (state.pending !== null) {
-    if (state.pending === 'unload') lines.push('A pending request will remove the capability overlay at the next turn boundary.')
-    else lines.push(`A pending request will overlay the capabilities of "${state.pending}" at the next turn boundary.`)
+    if (state.pending === 'unload') lines.push('A pending request will remove the capability overlay at the next step boundary.')
+    else lines.push(`A pending request will overlay the capabilities of "${state.pending}" at the next step boundary.`)
   }
   lines.push(
-    'This plugin loads a preset as a tools-only overlay at a turn boundary: the target preset\'s tool set replaces ' +
-      'this session\'s tool set for subsequent turns, while the system prompt (persona and tool guidance) is left ' +
-      'unchanged and the target\'s persona prompt is appended to the conversation tail as new context. The recorded ' +
+    'This plugin loads a preset as a tools-only overlay at a step boundary: the target preset\'s tool set replaces ' +
+      'this session\'s tool set from the next model step on, while the system prompt (persona and tool guidance) is ' +
+      'left unchanged and the target\'s persona prompt is appended to the conversation tail as new context. A tool ' +
+      'name the session already offers keeps its current base-mode implementation. The recorded ' +
       'mode does not change; the overlay is remembered and re-applied when the session is created again; fork/child ' +
       'sessions do not inherit it. The overlay cannot change between direct (native) tools and the programmatic ' +
       'PTC/PPTC tool root.',
@@ -498,8 +507,8 @@ function renderRoster(rows, state) {
   lines.push('')
   lines.push(
     'Load capabilities with load_agent_preset; remove them with unload_agent_preset. A model tool call made during a ' +
-      'turn takes effect at that turn\'s boundary (the current turn keeps its current tool set). The system prompt ' +
-      'is never rewritten by this plugin.',
+      'step takes effect at the end of that step, so the very next step already declares the new tool set (the current ' +
+      'step keeps its current tool set). The system prompt is never rewritten by this plugin.',
   )
   return lines.join('\n')
 }
@@ -518,8 +527,9 @@ function cancelPending(runtime, sessionId) {
 }
 
 /**
- * Apply whichever plan is pending for one Agent, synchronously. Called only at
- * a turn boundary (turn/end, turn/start fallback, or while idle at creation).
+ * Apply whichever plan is pending for one Agent, synchronously. Called at a
+ * step boundary (step/end, with step/start and turn/end as fallbacks, or while
+ * between steps / idle when the request itself arrives at a boundary).
  *
  * @param ctx - Host context.
  * @param agent - the target agent.
@@ -586,7 +596,7 @@ function applyPending(ctx, agent, runtime) {
 /**
  * Prepare and schedule a capability load. The async preparation (target tool
  * definitions, persona prompt, base guidance snapshot) happens now; the actual
- * overlay application happens synchronously at the next turn boundary.
+ * overlay application happens synchronously at the next step boundary.
  *
  * @param ctx - Host context.
  * @param agent - the target agent.
@@ -698,8 +708,8 @@ function renderUnloaded(result) {
     return `No capability overlay is active: this session already uses its own mode "${result.state.current ?? result.state.baseline}". Nothing changed.`
   }
   const when = result.status === 'applied'
-    ? 'were removed at this turn boundary'
-    : 'will be removed at the next turn boundary (the current turn keeps its current tool set)'
+    ? 'were removed at this step boundary'
+    : 'will be removed at the next step boundary (the current step keeps its current tool set)'
   const removed = result.previousTargetId === undefined ? 'the overlaid capabilities' : `the capabilities from "${result.previousTargetId}"`
   return [
     `${removed[0].toUpperCase()}${removed.slice(1)} ${when}.`,
@@ -785,13 +795,16 @@ export function apply(ctx) {
     cancelPending(runtime, id)
   }), 'readable-preset: release overlays on agent disposal')
 
-  // Turn boundaries: apply a pending capability change at turn/end, and use
-  // turn/start as a fallback so a queued plan can never be missed. A platform
-  // preset selection supersedes the overlay (the platform recorded a new mode).
+  // Step boundaries: apply a pending capability change at step/end so the next
+  // pre-step captures the new tool set and claims the injected persona context
+  // (agent.inject queues for next-step). step/start and turn/end stay as
+  // fallbacks so a queued plan can never be missed. The step that just ended
+  // keeps the tool set it captured. A platform preset selection supersedes the
+  // overlay (the platform recorded a new mode).
   ctx.effect(() => ctx.on('session/event', (session, event) => {
     const id = session?.id
     if (typeof id !== 'string' || event === null || typeof event !== 'object') return
-    if (event.type === 'turn/end' || event.type === 'turn/start') {
+    if (event.type === 'step/end' || event.type === 'step/start' || event.type === 'turn/end') {
       const agent = agentOf(id)
       if (agent !== undefined) applyPending(ctx, agent, runtime)
       return
@@ -808,7 +821,7 @@ export function apply(ctx) {
       cancelPending(runtime, id)
       if (agent !== undefined) runtime.publish(id)
     }
-  }, { global: true }), 'readable-preset: apply at turn boundaries')
+  }, { global: true }), 'readable-preset: apply at step boundaries')
 
   /** Open SSE responses, so unloading the plugin ends them instead of leaking them. */
   const streams = new Set()
@@ -868,9 +881,10 @@ export function apply(ctx) {
     description:
       'List every AgentPreset declared in this profile together with the tools each one composes, its description, ' +
       'whether it is the default, whether it is the session\'s recorded mode, and whether its capabilities are ' +
-      'currently overlaid. This plugin loads a preset as a tools-only overlay at a turn boundary: the target tool ' +
-      'set replaces the session\'s tools for subsequent turns while the system prompt (persona and tool guidance) is ' +
-      'left unchanged, and the target\'s persona prompt is appended to the conversation tail as new context. The ' +
+      'currently overlaid. This plugin loads a preset as a tools-only overlay at a step boundary: the target tool ' +
+      'set replaces the session\'s tools from the next model step on while the system prompt (persona and tool ' +
+      'guidance) is left unchanged, and the target\'s persona prompt is appended to the conversation tail as new ' +
+      'context. A tool name the session already offers keeps its current base-mode implementation. The ' +
       'recorded mode does not change. This tool is global, so it works even when the session has no other tools.',
     parameters: {
       type: 'object',
@@ -905,10 +919,12 @@ export function apply(ctx) {
     description:
       'Load the capabilities of an AgentPreset onto this session as a tools-only overlay: the preset\'s declaration ' +
       '(persona prompt and plugin rows) is returned as this tool\'s result, its tool set replaces the session\'s ' +
-      'tools for subsequent turns, and its persona prompt is appended to the conversation tail as new context. The ' +
-      'capability change takes effect at the next TURN BOUNDARY (end of the current turn), never inside the running ' +
-      'turn. The session\'s recorded mode and its system prompt (persona and tool guidance) are NOT changed, so the ' +
-      'cached prompt prefix stays intact. The overlay is remembered per session and re-applied on resume; fork/child ' +
+      'tools from the next model step on, and its persona prompt is appended to the conversation tail as new context. ' +
+      'The capability change takes effect at the next STEP BOUNDARY: the current step keeps the tool set it already ' +
+      'declared, and the step that follows this one sees the new set. Names the session already offers keep their ' +
+      'current base-mode implementation; only added/removed tool names change. The session\'s recorded mode and its ' +
+      'system prompt (persona and tool guidance) are NOT changed, so the cached prompt prefix stays intact. The overlay ' +
+      'is remembered per session and re-applied on resume; fork/child ' +
       'sessions do not inherit it. It cannot change between direct (native) tools and the programmatic PTC/PPTC tool ' +
       'root. Use unload_agent_preset to remove the overlay. This is a capability switch, not just a suggestion.',
     parameters: {
@@ -955,7 +971,8 @@ export function apply(ctx) {
   ctx.effect(() => ctx.tools.register({
     name: 'unload_agent_preset',
     description:
-      'Remove the capability overlay loaded with load_agent_preset at the next TURN BOUNDARY. The session returns ' +
+      'Remove the capability overlay loaded with load_agent_preset at the next STEP BOUNDARY (the end of the current ' +
+      'step; the following step already sees the restored tool set). The session returns ' +
       'to the tool set of its recorded mode; the recorded mode and system prompt were never changed anyway. A ' +
       'withdrawal notice is appended as new conversation content at that boundary. Fails as a no-op when no ' +
       'capability overlay is active. The persona prompt already appended as history cannot be deleted; the newer ' +

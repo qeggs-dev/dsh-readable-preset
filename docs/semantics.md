@@ -4,30 +4,44 @@
 
 DSH 0.4.1 起，AgentPreset 是任务级**会话模式**：`agentPresetSelectable` 为 `unrecorded` / `recorded` / `started`，已有轮次在记录的预设下启动后 `agentPresets.select` 永久 `agent-preset/locked`；`recompose` 已移除。整棵预设切换会换掉系统提示词（persona、agent-instructions 等）和工具集，让下一请求与前缀缓存脱节。
 
-本插件不改记录的模式，只做**作用域内工具覆盖**，并在轮次边界应用。
+本插件不改记录的模式，只做**作用域内工具覆盖**，并在步骤边界应用。
 
 ## 覆盖层做了什么
 
 在 `agent/ctx` 这个 Agent 作用域上：
 
-1. **捕获基线**（首次覆盖前）：`ctx.tools.getAll(agent)` 的可见工具；`systemPrompt.assemble({ session, scope: agent })` 里每个原工具 `guidance` 段的最终文本与顺序。
-2. **准备目标**（异步，可在运行中做）：`agentPresets.resolve(id)` 规范化目标；`agentPresets.acquireScope(id)` 借到目标预设计算的 scope；`ctx.tools.getAll(lease.key)` 取目标预设可见的工具定义；`systemPrompt.assemble({ session, scope: lease.key })` 取 `deployment:persona-prefix` / `deployment:persona-suffix` 并插值出 persona 提示词。lease 由覆盖层持有，卸载/释放时归还。
+1. **捕获基线**（首次覆盖前）：`ctx.tools.getAll(agent)` 的可见工具；`systemPrompt.assemble({ agent, session, scope: agent })` 里每个原工具 `guidance` 段的最终文本与顺序。传 `agent` 是为了让 `{{model}}`/`{{provider}}` 这类读 `context.agent` 的变量 provider 正确插值。
+2. **准备目标**（异步，可在运行中的步骤里做）：`agentPresets.resolve(id)` 规范化目标；`agentPresets.acquireScope(id)` 借到目标预设计算的 scope；`ctx.tools.getAll(lease.key)` 取目标预设可见的工具定义；`systemPrompt.assemble({ agent, session, scope: lease.key })` 取 `deployment:persona-prefix` / `deployment:persona-suffix` 并插值出 persona 提示词。lease 由覆盖层持有，卸载/释放时归还。
 3. **边界同步应用**（`applyCapability`）：
-   - 把目标工具定义（去掉 `guidance`）通过 `agent.ctx.tools.register()` 注册到 Agent 作用域；
+   - 只把**基线没有的同名工具**（目标独有）的定义去掉 `guidance` 后通过 `agent.ctx.tools.register()` 注册到 Agent 作用域；基线已有的同名工具**保留基线实现**（见「同名工具」）；
    - 用 `agent.ctx.tools.restrict({ deny: 基线工具中目标没有的名字 })` 隐藏原模式多出来的工具；
    - 把步骤 1 捕获的原模式 `guidance` 段用 `agent.ctx.systemPrompt.section()` 以相同 name/order/文本重新挂载（`interpolate:false`），这样隐藏/替换工具不会退休或改写这些系统提示词段；目标工具的 guidance 不出现。
-4. **补发上下文**：`agent.inject(createUserMessage({ content: [text], source: { kind: 'readable-preset', form: 'notice', ... } }))`。内容是能力变化说明 + 目标 persona（`<persona-prompt>`）；它落成 `agent/inbox/spliced`，在边界后的下一步进入上下文。
+4. **补发上下文**：`agent.inject(createUserMessage({ content: [text], source: { kind: 'readable-preset', form: 'notice', ... } }))`。内容是能力变化说明 + 目标 persona（`<persona-prompt>`）；它落成 `agent/inbox/spliced`，进入 `next-step` 队列，由下一次 `preStep` 领取，在边界后的下一步进入上下文。
 
-因此：**系统提示词（persona、instructions 与原工具 guidance）逐段保持原样；只有模型可见的工具声明变了；persona 文案作为新内容追加在会话尾部。**
+因此：**系统提示词（persona、instructions 与原工具 guidance）逐段保持原样；模型可见的工具声明按名字集合变为目标预设的（同名保留基线实现）；persona 文案作为新内容追加在会话尾部。**
 
-## 轮次边界
+## 步骤边界
 
-`atBoundary(ctx, agent)` 用 `ctx.agents.turnBoundaryOf(agent.session).openTurnStartSeq === null` 判断没有打开中的轮次。
+平台在每个模型步骤开始时 `ToolStep.capture(tools, agent)` 固定该步向模型声明的工具集；步骤结束时在 `finally` 同步追加 `step/end`。`session/event` 的监听器在 append 时同步触发，因此：
 
-- 空闲时请求：准备完成后若仍在边界，立即同步应用并注入。
-- 运行中请求：只准备并排程（`pending`），不注册/不注入；在 `session/event` 的 `turn/end` 时同步应用；`turn/start` 作为兜底再检查一次。
+`atBoundary(ctx, agent)` 读取 `ctx.agents.turnBoundaryOf(agent.session)`：
+
+- `openTurnStartSeq === null`（轮次之间）→ 边界，可立即应用；
+- 否则只有 `lastStepBoundary.kind === 'end'`（同一轮内两步之间）→ 边界，可立即应用；下一步的 `preStep` 会重新 capture，所以下一步即生效；
+- 最新边界是 `start`（步骤运行中，包括正在执行工具调用时）→ 不能立即改，只排程。
+
+行为：
+
+- 轮次之间或两步之间请求：准备完成后若仍在边界，立即同步应用并注入；下一步（或下一轮第一步）生效。
+- 步骤运行中请求：只准备并排程（`pending`），不注册/不注入，当前步骤继续用它开始时捕获的工具集；在 `session/event` 的 **`step/end`** 时同步应用并注入，下一步的 `preStep` 重新 capture 工具集并 claim 注入的 persona 消息。`step/start` 与 `turn/end` 仅作兜底再检查一次（若兜底在 `step/start` 才触发，已捕获的当前步不变，下一步才看到变化）。
 - 同一会话的操作按队列串行（工具调用与菜单 POST 共用）。新的请求会取消旧的 pending（释放其 lease）；已应用覆盖层切换目标时先释放旧覆盖层再应用新的。
 - 平台产生 `agent-preset/selected` 事件（`select` 成功）时，覆盖层与 pending 会被丢弃并忘记持久化记录：平台记录的新模式优先。
+
+## 同名工具
+
+目标预设的工具定义可能在创建时捕获目标预设作用域里的服务（真实例子：`minimal` 的持久终端 `pwsh` 依赖目标作用域挂载的服务）。如果把它注册到仍运行在基线作用域（如 `standard`）的 Agent 上并替换同名基线工具，工具调用会失败（实测错误为 `PTY shell exited during startup`）。
+
+因此覆盖层对**基线已有的工具名一律保留基线实现/描述**，只注册目标独有的工具、隐藏目标没有的工具。可见工具名集合仍与目标预设一致，但同名工具的行为是基线的。目标独有工具是目标作用域里的定义对象（复制去掉 guidance）；其作用域由 lease 保持挂载。
 
 ## 持久化
 
@@ -45,7 +59,7 @@ DSH 0.4.1 起，AgentPreset 是任务级**会话模式**：`agentPresetSelectabl
 
 `ctx.tools.register()` 会把工具的 `guidance` 一起注册成系统提示词段，且 guidance 段只在查看方作用域解析到该工具定义时渲染；`restrict` 或更近的同名定义会隐藏该段并写入退休提示。若直接按目标工具集增删，系统提示词会变。覆盖层因此：
 
-- 目标工具去掉 `guidance` 后注册（不加新段）；
+- 目标独有的工具去掉 `guidance` 后注册（不加新段）；
 - 基线的 guidance 段用原文本在 Agent 作用域覆盖挂载（保持渲染文本不变）。
 
 代价：原模式 guidance 可能提到已被隐藏的工具，而新工具没有自己的 guidance 提示。这是"不碰提示词（保缓存）"的直接结果；如果希望 guidance 跟随工具集变化，需要另一套策略（会修改系统提示词）。
@@ -53,7 +67,8 @@ DSH 0.4.1 起，AgentPreset 是任务级**会话模式**：`agentPresetSelectabl
 ## 已知限制
 
 - 只支持**原生工具根**之间切换。基线或目标的可见工具里出现 `run_code`（PTC/PPTC 的程序化根）时，准备阶段就抛错并说明新建任务。
-- 重新注册的目标工具是目标预设作用域里的 ToolDefinition 对象（复制去掉 guidance）。工具定义若依赖其注册作用域的私有服务，仍通过其原始 execute 闭包工作；目标预设的 scope 由 lease 保持挂载。
+- **同名工具不切换实现**：目标预设与基线同名的工具保留基线实现与描述（见「同名工具」）。仅目标独有的工具会被新增，目标没有的工具会被移除。
+- 目标独有工具沿用目标预设作用域里的 ToolDefinition 对象（复制去掉 guidance），执行时仍由原始闭包工作，目标作用域的 lease 保持挂载；但它们运行在 Agent 的基线作用域里，依赖目标作用域服务的**目标独有**工具尚未在真实宿主逐一验证，可能失败。实机验证过的是 `standard → minimal` 场景（其同名 `pwsh` 问题已由保留基线实现解决）。
 - 原模式的工具 guidance 保持原文；目标工具的 guidance 不注册（见上）。
 - persona 上下文一旦追加就在历史中；卸载只能追加撤回说明，不能删旧消息。
 - 覆盖层不改变记录模式；平台选择新会话模式会使覆盖层失效。fork/子会话不继承。

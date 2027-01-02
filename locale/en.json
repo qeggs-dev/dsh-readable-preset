@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Readable Presets",
-    "description": "Loads an AgentPreset as a turn-boundary capability overlay on a live session: the target preset's tool set replaces the session's tools while the system prompt and its tool guidance stay untouched, and the target's persona prompt is appended to the conversation tail as new context."
+    "description": "Loads an AgentPreset as a step-boundary capability overlay on a live session: the target preset's tool set replaces the session's tools from the next model step while the system prompt and its tool guidance stay untouched (a name the session already offers keeps its base implementation), and the target's persona prompt is appended to the conversation tail as new context."
   }
 }
