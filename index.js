@@ -15,7 +15,9 @@
  *   prompt sections are kept verbatim and the target tools' guidance is not
  *   injected, so the system prompt stays byte-for-byte the base mode's.
  * - The target preset's persona prompt is appended to the conversation TAIL as
- *   a new user context message (agent.inject), not spliced into the system
+ *   a new user context message: it is queued at the step boundary and added to
+ *   the next step's `agent/pre-step` decision messages (persisted as a
+ *   `user/message` before the request is built), never spliced into the system
  *   prompt. Prefix caching stays intact.
  * - The session's recorded mode and its platform label never change. The
  *   overlay target is remembered per session and re-applied on `agent/created`
@@ -78,7 +80,7 @@ function reasonOf(error) {
   return error instanceof Error ? error.message : String(error)
 }
 
-/** Minimal user message accepted by `agent.inject()`. */
+/** Minimal user message accepted as a pre-step decision message. */
 function createUserMessage(input) {
   return { id: randomUUID(), role: 'user', content: input.content, source: input.source }
 }
@@ -428,7 +430,7 @@ function renderLoaded(result, state) {
     const injection = result.overlay?.injection
     lines.push(
       injection?.ok
-        ? 'The persona prompt was appended as new conversation content at this boundary; it enters the next step.'
+        ? 'The persona prompt is queued as new conversation content and is added to the conversation tail when the next step starts.'
         : `The persona context was not delivered (${injection?.reason ?? 'unknown reason'}).`,
     )
     const remembered = result.overlay?.remembered
@@ -442,7 +444,7 @@ function renderLoaded(result, state) {
   } else {
     lines.push(
       plan.persona.length > 0
-        ? 'The persona prompt will be appended as new conversation content at that boundary.'
+        ? 'The persona prompt will be appended as new conversation content when the next step starts.'
         : 'This preset declares no persona prompt; no persona text will be appended.',
     )
   }
@@ -527,35 +529,28 @@ function cancelPending(runtime, sessionId) {
 }
 
 /**
- * Queue one plugin notice through `agent.inject()`.
+ * Queue one plugin notice for the Agent's next accepted model step.
  *
- * DSH refuses `Session.append` reentry while another append is being
- * published, and `session/event` listeners run inside that publication. An
- * overlay applied from the `step/end` listener therefore cannot inject
- * synchronously: the throw would be caught and the context silently lost.
- * Deferring the inject to a microtask lets the `step/end` append finish; the
- * microtask runs before the agent loop's continuation, hence before the next
- * pre-step claims the `next-step` inbox.
+ * The `step/end` listener runs inside DSH's SessionStore append publication,
+ * where a reentrant `Session.append` is refused (so `agent.inject()` cannot be
+ * called there). It would also be too late after the append: the agent loop
+ * continues in the same async frame and its next `preStep()` synchronously
+ * claims the `next-step` inbox before its first `await`, so a deferred
+ * `inject()` would only reach the step after that.
  *
- * @param ctx - Host context.
- * @param agent - the target agent.
+ * Instead the notice is appended to the `agent/pre-step` waterfall decision's
+ * `messages` by the plugin's pre-step listener. The agent loop persists every decision
+ * message as a durable `user/message` at the start of that next step, before
+ * building the request — the same hook the platform's plan-mode uses to
+ * narrate a change at a step boundary. The latest notice replaces an
+ * undelivered one, so the model never sees a stale loaded/withdrawal pair.
+ *
+ * @param runtime - plugin runtime holding the per-agent notice queue.
+ * @param agentId - owning agent session id.
  * @param message - the user context message to queue.
- * @param deferred - true when called from inside a session/event publication.
- * @param onDone - optional callback receiving `{ok, reason?}` after the attempt.
  */
-function queueNotice(ctx, agent, message, deferred, onDone) {
-  const send = () => {
-    try {
-      agent.inject(message)
-      onDone?.({ ok: true })
-    } catch (error) {
-      const reason = reasonOf(error)
-      onDone?.({ ok: false, reason })
-      ctx.logger?.warn?.(`readable-preset: could not queue a context notice for "${agent.id}": ${reason}`)
-    }
-  }
-  if (deferred) queueMicrotask(send)
-  else send()
+function queueNotice(runtime, agentId, message) {
+  runtime.notices.set(agentId, [message])
 }
 
 /**
@@ -566,10 +561,8 @@ function queueNotice(ctx, agent, message, deferred, onDone) {
  * @param ctx - Host context.
  * @param agent - the target agent.
  * @param runtime - plugin runtime.
- * @param deferredNotice - defer `agent.inject()` to a microtask because the
- *   caller runs inside a session/event publication (the step-boundary handler).
  */
-function applyPending(ctx, agent, runtime, deferredNotice = false) {
+function applyPending(ctx, agent, runtime) {
   const entry = runtime.pending.get(agent.id)
   if (entry === undefined) return
   runtime.pending.delete(agent.id)
@@ -586,10 +579,10 @@ function applyPending(ctx, agent, runtime, deferredNotice = false) {
     const forgotten = forgetOverlay(agent.id)
     if (!forgotten.ok) ctx.logger?.warn?.(`readable-preset: could not forget the overlay for "${agent.id}": ${forgotten.reason}`)
     const baseId = basePreset(ctx, agent) ?? plan.base?.presetId ?? 'the recorded mode'
-    queueNotice(ctx, agent, createUserMessage({
+    queueNotice(runtime, agent.id, createUserMessage({
       content: textBlock(renderUnloadNotice(previous.targetId, baseId)),
       source: { kind: NOTICE_KIND, form: 'notice', summary: `Agent preset "${previous.targetId}" capabilities unloaded` },
-    }), deferredNotice)
+    }))
     runtime.publish(agent.id)
     return
   }
@@ -610,10 +603,11 @@ function applyPending(ctx, agent, runtime, deferredNotice = false) {
   }
   overlay.remembered = rememberOverlay(agent.id, overlay.targetId)
   overlay.diff = capabilityDiff(overlay.base, overlay)
-  queueNotice(ctx, agent, createUserMessage({
+  queueNotice(runtime, agent.id, createUserMessage({
     content: textBlock(renderPromptNotice(overlay, overlay.diff)),
     source: { kind: NOTICE_KIND, form: 'notice', summary: `Agent preset "${overlay.targetId}" capabilities loaded` },
-  }), deferredNotice, (result) => { overlay.injection = result })
+  }))
+  overlay.injection = { ok: true, via: 'agent/pre-step' }
   runtime.applied.set(agent.id, overlay)
   runtime.publish(agent.id)
 }
@@ -740,8 +734,8 @@ function renderUnloaded(result) {
     `${removed[0].toUpperCase()}${removed.slice(1)} ${when}.`,
     `The session returns to its recorded mode "${result.base ?? result.state.baseline}" and its own tool set; its system prompt was never changed.`,
     result.status === 'applied'
-      ? 'A withdrawal notice was appended as new conversation content at this boundary.'
-      : 'A withdrawal notice will be appended as new conversation content at that boundary.',
+      ? 'A withdrawal notice is queued as new conversation content and is added when the next step starts.'
+      : 'A withdrawal notice will be appended as new conversation content when that following step starts.',
   ].join(' ')
 }
 
@@ -793,8 +787,8 @@ export function apply(ctx) {
     return ctx.agents.get(sessionId)
   }
 
-  /** Applied overlays and pending plans, keyed by session id. */
-  const runtime = { applied: new Map(), pending: new Map() }
+  /** Applied overlays, pending plans and undelivered context notices, keyed by session id. */
+  const runtime = { applied: new Map(), pending: new Map(), notices: new Map() }
 
   // Live state is pushed over /events only when a lifecycle event says it may
   // have changed. The snapshot a subscriber gets on connect is the same
@@ -818,23 +812,39 @@ export function apply(ctx) {
       disposeCapability(overlay)
     }
     cancelPending(runtime, id)
+    runtime.notices.delete(id)
   }), 'readable-preset: release overlays on agent disposal')
+
+  // Deliver queued notices on the Agent's next accepted model step. The
+  // waterfall runs inside the agent loop's next pre-step, after it captured the
+  // new tool set and before step() persists every decision message as a
+  // durable `user/message` and builds the request. Returning the notice in
+  // decision.messages therefore puts persona/withdrawal context in the very
+  // step that first sees the new tool set. A rejected or aborted pre-step
+  // keeps the notice queued for a later accepted step.
+  ctx.effect(() => ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next()
+    if (decision.kind === 'reject' || payload?.signal?.aborted === true) return decision
+    const id = payload?.agent?.id
+    const queued = runtime.notices.get(id)
+    if (queued === undefined || queued.length === 0) return decision
+    runtime.notices.delete(id)
+    return { ...decision, messages: [...decision.messages, ...queued] }
+  }), 'readable-preset: deliver context notices at the next pre-step')
 
   // Step boundaries: apply a pending capability change at step/end so the next
   // pre-step captures the new tool set. The persona or withdrawal notice is
-  // queued with agent.inject() from a microtask (deferredNotice): this listener
-  // runs inside the step/end append, and DSH refuses a reentrant append. The
-  // microtask runs after that append and before the next pre-step claims the
-  // next-step inbox, so tools and context reach the same following step.
-  // step/start and turn/end stay as fallbacks so a queued plan can never be
+  // only queued here (see queueNotice); the pre-step listener above adds it to the
+  // next step's messages, so tools and context reach the same following step.
+  // step/start, turn/start and turn/end stay as fallbacks so a queued plan can never be
   // missed. The step that just ended keeps the tool set it captured. A platform
   // preset selection supersedes the overlay (the platform recorded a new mode).
   ctx.effect(() => ctx.on('session/event', (session, event) => {
     const id = session?.id
     if (typeof id !== 'string' || event === null || typeof event !== 'object') return
-    if (event.type === 'step/end' || event.type === 'step/start' || event.type === 'turn/end') {
+    if (event.type === 'step/end' || event.type === 'step/start' || event.type === 'turn/end' || event.type === 'turn/start') {
       const agent = agentOf(id)
-      if (agent !== undefined) applyPending(ctx, agent, runtime, true)
+      if (agent !== undefined) applyPending(ctx, agent, runtime)
       return
     }
     if (event.type === 'agent-preset/selected') {
@@ -847,6 +857,7 @@ export function apply(ctx) {
         ctx.logger?.warn?.(`readable-preset: dropped the capability overlay for "${id}" because the platform recorded a new mode`)
       }
       cancelPending(runtime, id)
+      runtime.notices.delete(id)
       if (agent !== undefined) runtime.publish(id)
     }
   }, { global: true }), 'readable-preset: apply at step boundaries')
@@ -861,6 +872,7 @@ export function apply(ctx) {
       if (entry.plan.kind === 'load') disposePlan(entry.plan)
     }
     runtime.pending.clear()
+    runtime.notices.clear()
   }, 'readable-preset: close state streams and release overlays')
 
   // Re-apply a remembered overlay when a session is created again — a resume

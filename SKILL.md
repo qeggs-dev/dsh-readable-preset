@@ -19,17 +19,17 @@ plugin_manager install_bundle  target = <本仓库目录>
   - 目标预设独有的工具定义注册到该 Agent（不带 `guidance`）；目标没有的原模式工具用 `restrict` 隐藏；
   - **同名工具保留基线实现**（目标定义可能依赖目标预设作用域的服务，而 Agent 在基线作用域执行）；
   - 目标工具的 `guidance` 不注入，原模式的 `guidance` 段按原文保留 → 系统提示词（含工具 guidance）逐段不变，前缀缓存不受 persona/instructions 影响；
-  - 目标预设的 persona 提示词作为新的 user 上下文通过 `agent.inject()` 追加到会话尾部（`next-step` 队列）。
-- 工具变更在**步骤边界**应用（每个模型步骤在开始时已捕获工具集）：步骤运行中调用会排到该步结束的 `step/end`（`step/start`、`turn/end` 兜底）；**当前步骤工具集不变，下一步起生效**，不必等整轮结束。persona 上下文也由下一步的 `preStep` 领取，与工具集同时生效。
-- `step/end` 的监听器在 Session append 发布中，DSH 禁止重入 append；因此边界事件里的 `agent.inject()` 排到微任务（append 结束后、下一次 `preStep` 领取之前），persona/撤回说明不会因重入错误丢失。
+  - 目标预设的 persona 提示词（连同能力变化说明）作为新的 user 上下文消息排队，由下一次 `agent/pre-step` 的 `decision.messages` 追加到会话尾部，并在 `step()` 开头被 agent loop 持久化为 `user/message`。
+- 工具变更在**步骤边界**应用（每个模型步骤在开始时已捕获工具集）：步骤运行中调用会排到该步结束的 `step/end`（`step/start`、`turn/start`、`turn/end` 兜底）；**当前步骤工具集不变，下一步起生效**，不必等整轮结束。persona 上下文由同一次 `preStep` 的 decision 追加，与工具集在下一步同时生效。
+- 不使用 `agent.inject()`：`step/end` 的监听器在 Session append 发布中（DSH 禁止重入 append），且下一次 `preStep` 在第一个 `await` 前已同步领取 `next-step` 队列，延后的 inject 会晚一步。改用平台 `plan-mode` 同款的 `agent/pre-step` waterfall，把排队通知加入 `decision.messages`；被 reject/中止的 pre-step 不消耗通知，每个会话只保留最新一条未投递通知。
 - 会话记录的模式、平台标签、`session_info` 不变；覆盖层目标由插件存在 version 2 记录里，`agent/created` 时重放（persona 已在日志中，不重复注入）。fork/子会话不继承。
 - `run_code` 的程序化根（PTC/PPTC）与原生工具根之间不能通过覆盖层相切，调用会得到明确错误并建议新建任务。
 
 ## 3. 验收
 
 1. 任意会话标题栏 AgentPreset 标签右侧出现 `+`；菜单列出全部声明模式，行显示 `id（可读名称）`（如 `minimal（极简模式）`、`standard（传统模式）`、`ptc（智能体模式）`、`chat（聊天模式）`），并带工具数。
-2. 步骤运行中调用 `load_agent_preset`（或点菜单）：工具集**当前步骤不变**，结果说「排程到下一个步骤边界」；`list_agent_presets` 显示 pending。收到 `step/end` 后，**下一步**工具集变为目标预设的工具名集合（新增/移除；同名工具保留基线实现），系统提示词段不变；会话日志出现带 `[readable-preset]` 的 `agent/inbox/spliced`，含目标 persona 的 `<persona-prompt>`。
-3. `unload_agent_preset`（或点已加载胶囊）：下一步边界恢复记录模式的工具集，并追加撤回说明；`list_agent_presets` 不再显示 loaded/pending。
+2. 步骤运行中调用 `load_agent_preset`（或点菜单）：工具集**当前步骤不变**，结果说「排程到下一个步骤边界」；`list_agent_presets` 显示 pending。收到 `step/end` 后，**下一步**（同一轮内）工具集变为目标预设的工具名集合（新增/移除；同名工具保留基线实现），系统提示词段不变；该步开始时会话日志出现 `source.kind: "readable-preset"` 的 `user/message`，含 `[readable-preset]` 能力说明与目标 persona 的 `<persona-prompt>`，紧接着的 `request/header` 工具数/名已变化。
+3. `unload_agent_preset`（或点已加载胶囊）：下一个步骤边界恢复记录模式的工具集，并在紧接的那一步追加撤回说明（同样是 `readable-preset` 的 `user/message`）；`list_agent_presets` 不再显示 loaded/pending。
 4. 会话记录的模式与平台标签全程不变；`agent-preset/selected` 不新增（除非平台自己选了新会话模式——那会丢弃覆盖层）。
 5. 待边界期间调用 `unload` 或新 `load` 以最后一次为准；平台选择新会话模式会清除覆盖层。
 

@@ -16,9 +16,9 @@ DSH 0.4.1 起，AgentPreset 是任务级**会话模式**：`agentPresetSelectabl
    - 只把**基线没有的同名工具**（目标独有）的定义去掉 `guidance` 后通过 `agent.ctx.tools.register()` 注册到 Agent 作用域；基线已有的同名工具**保留基线实现**（见「同名工具」）；
    - 用 `agent.ctx.tools.restrict({ deny: 基线工具中目标没有的名字 })` 隐藏原模式多出来的工具；
    - 把步骤 1 捕获的原模式 `guidance` 段用 `agent.ctx.systemPrompt.section()` 以相同 name/order/文本重新挂载（`interpolate:false`），这样隐藏/替换工具不会退休或改写这些系统提示词段；目标工具的 guidance 不出现。
-4. **补发上下文**：`agent.inject(createUserMessage({ content: [text], source: { kind: 'readable-preset', form: 'notice', ... } }))`。内容是能力变化说明 + 目标 persona（`<persona-prompt>`）；它落成 `agent/inbox/spliced`，进入 `next-step` 队列，由下一次 `preStep` 领取，在边界后的下一步进入上下文。
+4. **补发上下文**：边界应用时排队一条 user 上下文消息 `createUserMessage({ content: [text], source: { kind: 'readable-preset', form: 'notice', ... } })`，内容是能力变化说明 + 目标 persona（`<persona-prompt>`）。插件的 `agent/pre-step` waterfall 监听器在下一个被接受的步骤里把排队消息追加到 `decision.messages` 末尾；agent loop 在 `step()` 开头把每条 decision message 持久化为 `user/message`（追加到会话尾部）再构造请求。因此 persona 与切换后的工具集在**同一步**生效。
 
-注入时机：`session/event` 的 `step/end` 监听器运行在 Session append 的发布区间内，DSH 的 SessionStore 以 `session append cannot reenter while another append is being published` 拒绝重入 append。因此从步骤边界事件触发的注入经 `queueMicrotask` 延后：微任务在 append 发布结束后立即执行，且排在 agent loop 的 `await step()` 续体之前，所以 persona/撤回说明仍由紧接的下一次 `preStep` 从 `next-step` 队列领取，与工具切换在同一步生效。空闲或两步之间直接到达的请求不在 append 发布中，注入同步执行。
+注入时机：`session/event` 的 `step/end` 监听器运行在 Session append 的发布区间内，DSH 的 SessionStore 以 `session append cannot reenter while another append is being published` 拒绝重入 append，所以在监听器里同步调用 `agent.inject()` 会抛错；只 catch 不重试会让 persona 注入静默丢失。把它排到微任务/下一 tick 也不够：agent loop 在追加 `step/end` 的同一个 async frame 里继续，下一次 `preStep()` 在第一个 `await` 之前就同步执行了 `inbox.claim('next-step')`，延后的 inject 只能被再下一步领取（实机表现为工具已在下一步切换，persona 却晚一步）。因此插件改用平台 `plan-mode` 同款的 `agent/pre-step` waterfall：边界只把通知排入 `runtime.notices`，下一步的 pre-step 把它加入 `decision.messages`，由 agent loop 在构造请求前持久化。被 reject 或 `signal.aborted` 的 pre-step 不消耗通知；每个会话只保留最新一条未投递通知（加载被撤回时旧 persona 通知被替换，平台 `agent-preset/selected` 或 agent 释放时清空）。
 
 因此：**系统提示词（persona、instructions 与原工具 guidance）逐段保持原样；模型可见的工具声明按名字集合变为目标预设的（同名保留基线实现）；persona 文案作为新内容追加在会话尾部。**
 
@@ -34,8 +34,8 @@ DSH 0.4.1 起，AgentPreset 是任务级**会话模式**：`agentPresetSelectabl
 
 行为：
 
-- 轮次之间或两步之间请求：准备完成后若仍在边界，立即同步应用并注入；下一步（或下一轮第一步）生效。
-- 步骤运行中请求：只准备并排程（`pending`），不注册/不注入，当前步骤继续用它开始时捕获的工具集；在 `session/event` 的 **`step/end`** 时同步应用并注入，下一步的 `preStep` 重新 capture 工具集并 claim 注入的 persona 消息。`step/start` 与 `turn/end` 仅作兜底再检查一次（若兜底在 `step/start` 才触发，已捕获的当前步不变，下一步才看到变化）。
+- 轮次之间或两步之间请求：准备完成后若仍在边界，立即同步应用工具覆盖并把通知排入队列；下一次 pre-step 把通知加入该步 messages（若此刻空闲，则等下一次唤醒的 pre-step）。
+- 步骤运行中请求：只准备并排程（`pending`），不注册/不改提示词/不排队通知，当前步骤继续用它开始时捕获的工具集；在 `session/event` 的 **`step/end`** 时同步应用工具覆盖并把通知排入队列；下一步的 `preStep` 重新 capture 工具集，pre-step waterfall 把通知追加到 `decision.messages`，随后在 `step()` 开头写成 `user/message`。`step/start`、`turn/start`、`turn/end` 仅作兜底再检查一次（若兜底在 `step/start` 才触发，已捕获的当前步不变，下一步才看到变化）。
 - 同一会话的操作按队列串行（工具调用与菜单 POST 共用）。新的请求会取消旧的 pending（释放其 lease）；已应用覆盖层切换目标时先释放旧覆盖层再应用新的。
 - 平台产生 `agent-preset/selected` 事件（`select` 成功）时，覆盖层与 pending 会被丢弃并忘记持久化记录：平台记录的新模式优先。
 
