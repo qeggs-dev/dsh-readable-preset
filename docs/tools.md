@@ -1,55 +1,46 @@
 # 工具
 
-三个工具面向模型，文案一律英文（让模型当指令读更可靠）；界面文案走 Client 字典（中/英）。
-
-每个工具都有一个**必填的 `description` 参数**：说明这次调用是干什么的，≤500 字符、不允许换行；工具结果首行回显 `Purpose: …`。
-
-## 两代运行时的语义
-
-- **DSH ≤ 0.4.0**：`load_agent_preset` 走 `agentPresets.recompose` —— 运行时覆盖层，不改会话记录的预设，可随时切换；`unload_agent_preset` 回到记录的预设，重启后由插件记录回放。
-- **DSH 0.4.1+**：`recompose` 已移除。`load_agent_preset` 改调公开的 `agentPresets.select(agent, id)`：这是**记入会话日志的主预设选择**（`agent-preset/selected`），不是覆盖层。会话还有轮次在跑、或已有轮次在记录的预设下启动过时，注册表返回 `agent-preset/locked` —— 插件把拒绝转成可操作的错误说明（新开会话再用目标预设）。尚未开始的会话仍可用 `load_agent_preset` 切换。此版本没有可用的 `unload_agent_preset`（没有覆盖层可卸，调用返回说明错误）。`list_agent_presets` 会按当前运行时说明这些规则。
+插件只注册一个模型工具：`list_agent_presets`（**只读**）。新范式下没有 `load_agent_preset` 或 `unload_agent_preset`。
 
 ## `list_agent_presets`
 
-列出配置里所有 AgentPreset：id、名称、描述、是否默认、是否可激活，以及**每个预设会组装出的工具清单**。它是全局工具，所以在一个「没有任何其它工具」的组装里也能用——空会话可以靠它自举。
+列出本 profile 声明的全部会话模式（含被平台选择器隐藏的 `standard` / `minimal`），每个模式的工具数与工具名、描述、默认标记，以及当前会话的模式与可选性。
 
-参数：只有 `description`。
+参数：`description`（必填，一句话说明为何需要名单，用于合规记录）。
 
-## `load_agent_preset`
-
-（0.4.1+ 走 `select`，见上节；≤0.4.0 是运行时覆盖层。）
-
-像加载文件一样加载一个预设：把该预设的**声明全文（含 persona 提示词）作为工具结果交给模型**，把**提示词另作一条上下文注入**（见下节），同时把当前会话的组装切过去——目标预设有的工具打开、没有的工具关掉，persona 从下一步起接管系统提示词。
-
-参数：`id`（预设 id，与 `list_agent_presets` 的结果一致）、`description`。
-
-## `unload_agent_preset`（仅 DSH ≤ 0.4.0）
-
-卸掉当前加载的覆盖层，回到会话**记录的预设**。工具集与系统提示词 persona 一并回退，覆盖层记录被删除，重启后不再回放。
-
-卸载同样会注入一条上下文：说明「模式 X 已卸载、现在是 Y」，并在 Y 自己声明了 persona 时附上**恢复后的 persona 提示词**。被卸载模式的提示词本身留在历史里，不删不改。
-
-参数：只有 `description`。
-
-## 加载时把预设的提示词注入上下文
-
-`loadPreset` 在真正重绑组装之后，做三件事：
-
-1. 用 `compositionInventory()` 确认目标预设**自己声明了 `@deepseek-ai/dsh-persona` 行**——否则装配出来的 persona 段落是**部署级的全局 persona**，不能当成「这个预设的提示词」注入。
-2. 用 `systemPrompt.assemble({ agent, scope: agent })` 读该会话**重绑后**的提示词装配（`scope` 就是 agent——agent-loop 用 `createScope(loopCtx, this)` 把自己当 scope key），取 `deployment:persona-prefix` 与 `deployment:persona-suffix` 两段，按装配的 `variables` 插值掉 `{{model}}` 之类。
-3. 用 `agent.inject(...)` 投递一条 **user 角色**消息，`source: { kind: 'readable-preset', form: 'notice', summary }`，正文是：
+结果（`text`）：
 
 ```
-[readable-preset] Agent preset "<id>" (<name>) was loaded into this session, and its persona
-prompt is delivered here as context. Read it as the mode you now run: …
+Purpose: <description>
 
-<persona-prompt>
-…prefix + suffix 全文…
-</persona-prompt>
+Agent modes declared in this profile: 5.
+This session's mode is "standard".
+A mode is the AgentPreset a task runs. It is chosen before the session's first turn; a turn started under a
+recorded mode fixes it for the rest of the session, and the registry then refuses a switch with
+agent-preset/locked. This tool only reads. To use a different mode, the user picks it from the session
+header mode menu (or the session-mode picker): a session whose mode is not fixed yet takes the choice, and
+a started session gets a new task in that mode.
+
+- ptc — ptc [default]: 1 tools
+  run_code
+- standard — standard [current]: 215 tools
+  ...
 ```
 
-为什么不用工具结果代替：`agent.inject` 落成会话日志里的 `agent/inbox/spliced`，**在下一个被接纳的 step 进入上下文**，replay / fork 能重建、工具结果被修剪也不影响它；模型对 user 角色上下文当指令读，比把提示词塞在工具输出里更稳。会话空闲时注入不唤醒它（`inject` 不带 wakeup），等下一次有人说话才进上下文。
+- 当前会话没有记录模式时，用 `agentPresets.composedPreset(agent.ctx)` 读它正在运行的组装，并在文本里注明「记录里还没有模式」。
+- 记录与组装都读不到时写 `This session runs no recorded or composed mode.`。
+- 激活失败的模式写 `UNAVAILABLE (<诊断>)`，不会让工具抛错。
 
-失败不抛：目标预设没有自己的 persona、提示词为空、装配读不出来、投递失败，都只在工具结果里写一行原因（声明全文仍在工具结果里）。提示词超过 60000 字符会截断并标注。
+### 为什么没有切换工具
 
-卸载路径复用同一套读取，只是提示词来自**恢复后**的预设；恢复的预设没有 persona 行时只发一句说明，不塞空块。
+模型工具只在轮次内执行；带记录模式的会话在首轮 `turn/start` 时即 `agent-preset/locked`。把一次注定失败的选择暴露给模型没有意义。换模式是用户动作：菜单或平台选择器在会话仍可选时调用 `agentPresets.select`；会话已固定时用「以此模式新建任务」（`uiWorkspace.startSession({ agentPreset })`）。
+
+## Host 端只读名单路由
+
+`GET /readable-preset/presets`（非 GET 返回 405）返回：
+
+```json
+{ "ok": true, "presets": [{ "id": "minimal", "name": "minimal", "description": "", "isDefault": false, "toolCount": 182 }] }
+```
+
+包含全部声明模式（隐藏的也在内），供标题栏菜单显示。读失败时 `{ "ok": false, "error": "..." }`，菜单显示失败与「重试」。这是只读路由；没有 token/apply/events/state 之类的写入或推送通道。

@@ -1,9 +1,9 @@
 ---
 name: dsh-readable-preset
-description: 在运行中的 DSH 会话里读取、加载、卸载 AgentPreset，并在会话标题栏提供 + 与模式胶囊；用于把预设当作「可随时切换的模式」而不是新建会话时的一次性选择。
+description: 读取 DSH 的会话模式（AgentPreset）并在会话标题栏提供模式菜单：会话仍可选时把模式应用到当前会话，模式已固定时以该模式新建任务。
 ---
 
-# 安装可读预设
+# 可读预设（会话模式）
 
 ## 1. 安装插件
 
@@ -11,20 +11,24 @@ description: 在运行中的 DSH 会话里读取、加载、卸载 AgentPreset�
 plugin_manager install_bundle  target = <本仓库目录>
 ```
 
-行 id 必须是 `readable-preset`；装完重启 DSH（Host 半在宿主进程里被缓存）。
+行 id 必须是 `readable-preset`；包要求 DSH `^0.4.1-alpha.2`。装完重启 DSH（Host 半在宿主进程里被缓存）。刷新页面即可看到新的 Client 半。
 
-## 2. 验收（DSH ≤ 0.4.0 的覆盖层行为）
+## 2. 新范式
 
-1. 打开任意会话，标题栏 AgentPreset 标签右侧出现 `+`（没有加载模式时只有 `+`）。
-2. 点 `+`，浮层列出全部预设与各自工具数；点一项后出现模式胶囊，工具集与 persona 随之切换。
-3. 让模型调用 `list_agent_presets`，结果里能看到「started as X … currently runs Y」。
-4. 点胶囊卸载，回到会话记录的预设；会话标题栏的 AgentPreset 标签**全程不变**。
-5. 重启 DSH 后，先前加载的模式应当仍然生效（覆盖层记录在 `$DSH_HOME/plugin-data/dsh-readable-preset.json`）。
+- 模式是**任务级**属性：`agentPresetSelectable` 为 `unrecorded` / `recorded` / `started`；首轮在记录的预设下 `turn/start` 后变为 `started`，之后永久固定。
+- 平台只有 `agentPresets.select`，**没有**运行时覆盖层（`recompose` 已移除）；`unload_agent_preset` 这类概念不存在。
+- 本插件不再提供 `load_agent_preset` / `unload_agent_preset` 模型工具。模型只有只读的 `list_agent_presets`。
 
-> **DSH 0.4.1+**：`recompose` 已移除。load 走 `agentPresets.select`，把选择**记入 `agent-preset/selected`**（会话标签随它变）；只在会话首轮开始前允许，之后 `agent-preset/locked` 拒绝。没有胶囊、`unload_agent_preset` 不可用；重启按会话日志的记录（不是插件覆盖层）跑。验收改为：空会话在**标题栏菜单**里选预设成功（记录 `agent-preset/selected`、首次请求的工具与 persona 变化）；已开始会话的模型工具调用被 `agent-preset/locked` 拒绝并得到说明。模型工具在轮次内执行，不能作为带记录预设会话的首轮前入口。
+## 3. 验收
 
-## 3. 失败排查
+1. 任意会话的标题栏 AgentPreset 标签右侧出现 `+`；点开列出全部声明模式（含 `standard` / `minimal` 等被选择器隐藏的模式）与工具数。
+2. **仍可选的会话**（新任务、或尚无记录模式的会话）：菜单提示「选择一个模式用于当前会话；首轮开始后模式固定」。点一项 → 走平台 `agentPresets.select`，会话日志出现 `agent-preset/selected`；下一轮请求的工具集与 persona 随模式变化。
+3. **模式已固定的会话**（首轮已开始）：菜单提示「当前会话的模式已固定；选择模式会新建任务并使用该模式」。点一项 → 通过 `uiWorkspace.startSession({ agentPreset })` 打开一个使用该模式的新任务；当前会话不变。
+4. 让模型调用 `list_agent_presets`：返回全部声明模式、工具数/工具名、默认与当前模式；结果明确说明该工具只读、模式在首轮后固定。工具清单中没有 `load_agent_preset` / `unload_agent_preset`。
 
-- 控件整个不出现：确认宿主进程里有这个会话、且 `client.js` 已随页面加载（刷新页面）。
-- 浮层显示「工具清单不可用」：工具注册表 API 不匹配，检查 DSH 版本是否在两代 API 之外。
-- 重启后模式没恢复：看 `$DSH_HOME/plugin-data/dsh-readable-preset.json` 是否写入成功（写失败时工具结果里会注明）。
+## 4. 失败排查
+
+- 控件不出现：确认 Host 进程里有这个会话、`client.js` 已随页面加载；刷新页面。
+- 菜单一直「加载中」或显示失败：`GET /readable-preset/presets` 没有返回；检查 Host 半是否加载、`webServer` 是否可用；菜单里有「重试」。
+- 点选后提示被拒绝：把提示当作平台 `agentPresets.select` 的原始原因（例如 `agent-preset/locked`——会话在菜单打开期间已开始首轮）。之后菜单会按新状态显示「新建任务」分支。
+- 版本不兼容：DSH 0.4.1-alpha.2 以下没有本插件用的会话模式 API；本包用 `engines.dsh` 拒绝加载。

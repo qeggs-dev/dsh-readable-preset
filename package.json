@@ -1,12 +1,12 @@
 {
   "name": "@local/dsh-readable-preset",
-  "version": "1.5.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "author": "Qeggs",
   "license": "MIT",
-  "keywords": ["dsh", "dsh-plugin", "agent-preset", "preset", "persona", "mode-switch"],
-  "description": "Read, load, and unload AgentPresets from a running session: three model tools plus a mode switch beside the session's preset label. Uses the registry's public preset API: recorded select on DSH 0.4.1+ (locked after the first turn) and the runtime recompose overlay on older versions. Loading splices the preset's persona prompt into the session as context.",
+  "keywords": ["dsh", "dsh-plugin", "agent-preset", "session-mode", "preset", "mode", "task"],
+  "description": "Session modes for DSH 0.4.1+: a read-only mode roster (model tool and header menu) with each mode's tools, and a header menu that applies a mode to a still-selectable session through agentPresets.select or starts a new task in that mode once the session's mode is fixed.",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
@@ -28,6 +28,9 @@
     "LICENSE",
     "docs"
   ],
+  "engines": {
+    "dsh": "^0.4.1-alpha.2"
+  },
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
