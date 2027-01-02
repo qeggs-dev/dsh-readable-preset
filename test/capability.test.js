@@ -3,6 +3,7 @@ import test from 'node:test'
 
 import {
   capabilityDiff,
+  guidanceSectionsOf,
   interpolate,
   prepareCapability,
   readPersonaFromAssembly,
@@ -42,6 +43,28 @@ test('readPersonaFromAssembly interpolates prefix and suffix, ignoring absent se
   assert.equal(readPersonaFromAssembly(assembly), 'You are deepseek-flash.\n\nBe brief.')
   assert.equal(interpolate('{{unknown}} stays', { other: 'x' }), '{{unknown}} stays')
   assert.equal(readPersonaFromAssembly({ variables: {}, sections: [] }), '')
+})
+
+test('guidanceSectionsOf captures tool guidance and the standalone dynamic CUA section verbatim', () => {
+  const ctx = { systemPrompt: { getSectionOrder: (name) => (name === 'TOOL_COMPUTER_USE' ? 3000 : 10) } }
+  const definitions = [{ name: 'read', guidance: { section: 'tool:read', order: 'TOOL_GUIDANCE' } }]
+  const assembly = {
+    sections: [
+      { name: 'tool:read', text: 'READ GUIDANCE' },
+      { name: 'computer-use:dsh-cua', order: 3000, state: 'active', text: 'Use cua_run_code … call skill(computer-use).' },
+    ],
+  }
+  assert.deepEqual(guidanceSectionsOf(ctx, assembly, definitions), [
+    { name: 'tool:read', order: 10, text: 'READ GUIDANCE' },
+    { name: 'computer-use:dsh-cua', order: 3000, text: 'Use cua_run_code … call skill(computer-use).' },
+  ])
+  // A profile without CUA has no such section; a retired section is not kept.
+  assert.deepEqual(guidanceSectionsOf(ctx, { sections: [{ name: 'tool:read', text: 'READ GUIDANCE' }] }, definitions), [
+    { name: 'tool:read', order: 10, text: 'READ GUIDANCE' },
+  ])
+  assert.deepEqual(guidanceSectionsOf(ctx, {
+    sections: [{ name: 'computer-use:dsh-cua', order: 3000, state: 'retired', text: 'The CUA instructions no longer apply.' }],
+  }, []), [])
 })
 
 test('prepareCapability resolves aliases and reads target definitions and persona without rebinding', async () => {

@@ -32,6 +32,7 @@ function createHost() {
     sections: [
       { name: 'tool:read', text: 'READ GUIDANCE' },
       { name: 'tool:bash', text: 'BASH GUIDANCE' },
+      { name: 'computer-use:dsh-cua', order: 3000, state: 'active', text: 'USE CUA BASE GUIDANCE' },
       { name: 'deployment:persona-prefix', text: 'BASE PERSONA' },
     ],
   }
@@ -222,13 +223,16 @@ test('loading between steps overlays tools only, keeps guidance sections, and qu
     assert.equal('guidance' in h.agentRegistered.get('edit'), false)
     assert.deepEqual(h.restrictions, [{ deny: ['bash'] }])
 
-    // The base mode's tool-guidance prompt sections are kept verbatim (no
-    // retirement) and the target's guidance is not added.
-    assert.deepEqual(h.shadows.map((section) => section.name).sort(), ['tool:bash', 'tool:read'])
+    // The base mode's tool-guidance prompt sections and the standalone dynamic
+    // CUA guidance are kept verbatim (no retirement, no "replaces earlier
+    // instructions" update) and the target's guidance is not added.
+    assert.deepEqual(h.shadows.map((section) => section.name).sort(), ['computer-use:dsh-cua', 'tool:bash', 'tool:read'])
     assert.equal(h.shadows.find((section) => section.name === 'tool:read').text, 'READ GUIDANCE')
     assert.equal(h.shadows.find((section) => section.name === 'tool:bash').text, 'BASH GUIDANCE')
+    assert.equal(h.shadows.find((section) => section.name === 'computer-use:dsh-cua').text, 'USE CUA BASE GUIDANCE')
+    assert.equal(h.shadows.find((section) => section.name === 'computer-use:dsh-cua').order, 3000)
     assert.equal(h.shadows.every((section) => section.interpolate === false), true)
-    assert.equal(h.shadows.every((section) => section.order === 10), true)
+    assert.equal(h.shadows.filter((section) => section.name.startsWith('tool:')).every((section) => section.order === 10), true)
 
     // The persona is a durable user context message appended to the next
     // step's pre-step decision, after the messages already claimed from the
@@ -289,7 +293,7 @@ test('a change requested inside a running step waits for step/end, then reaches 
     // (it must not try to append a user message from inside the publication).
     assert.deepEqual([...h.agentRegistered.keys()].sort(), ['edit'])
     assert.deepEqual(h.restrictions, [{ deny: ['bash'] }])
-    assert.equal(h.shadows.length, 2)
+    assert.equal(h.shadows.length, 3)
     assert.equal(h.injections.length, 0)
     assert.equal(overlaySessions()[h.sessionId], 'minimal')
 

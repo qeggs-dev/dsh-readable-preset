@@ -18,7 +18,7 @@ plugin_manager install_bundle  target = <本仓库目录>
 - DSH 0.4.1 的会话模式记录被平台锁住（已开始第一轮的会话不能 `select`）；本插件不切换模式，只在 Agent 作用域上**覆盖工具集**：
   - 目标预设独有的工具定义注册到该 Agent（不带 `guidance`）；目标没有的原模式工具用 `restrict` 隐藏；
   - **同名工具保留基线实现**（目标定义可能依赖目标预设作用域的服务，而 Agent 在基线作用域执行）；
-  - 目标工具的 `guidance` 不注入，原模式的 `guidance` 段按原文保留 → 系统提示词（含工具 guidance）逐段不变，前缀缓存不受 persona/instructions 影响；
+  - 目标工具的 `guidance` 不注入，原模式的 `guidance` 段按原文保留；内置 CUA 单独注册、随工具可见性变化的 `computer-use:dsh-cua` 段也按基线原文阴影挂载 → 系统提示词（含工具 guidance）逐段不变，前缀缓存不受 persona/instructions 影响；
   - 目标预设的 persona 提示词（连同能力变化说明）作为新的 user 上下文消息排队，由下一次 `agent/pre-step` 的 `decision.messages` 追加到会话尾部，并在 `step()` 开头被 agent loop 持久化为 `user/message`。
 - 工具变更在**步骤边界**应用（每个模型步骤在开始时已捕获工具集）：步骤运行中调用会排到该步结束的 `step/end`（`step/start`、`turn/start`、`turn/end` 兜底）；**当前步骤工具集不变，下一步起生效**，不必等整轮结束。persona 上下文由同一次 `preStep` 的 decision 追加，与工具集在下一步同时生效。
 - 不使用 `agent.inject()`：`step/end` 的监听器在 Session append 发布中（DSH 禁止重入 append），且下一次 `preStep` 在第一个 `await` 前已同步领取 `next-step` 队列，延后的 inject 会晚一步。改用平台 `plan-mode` 同款的 `agent/pre-step` waterfall，把排队通知加入 `decision.messages`；被 reject/中止的 pre-step 不消耗通知，每个会话只保留最新一条未投递通知。
