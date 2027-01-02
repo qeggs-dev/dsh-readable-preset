@@ -1,0 +1,302 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
+import { tmpdir } from 'node:os'
+
+const dshHome = join(tmpdir(), 'readable-preset-capability-test-' + String(process.pid))
+rmSync(dshHome, { recursive: true, force: true })
+mkdirSync(dshHome, { recursive: true })
+process.env.DSH_HOME = dshHome
+
+const { apply } = await import('../index.js')
+
+let counter = 0
+
+/** A minimal Host with a fake Agent, tools registry, prompt registry and preset registry. */
+function createHost() {
+  const sessionId = 'sess-capability-' + String(++counter)
+  const state = { recorded: 'standard', boundary: null }
+  const baseDefs = [
+    { name: 'read', description: 'base read', execute() {}, guidance: { section: 'tool:read', order: 'TOOL_GUIDANCE', text: 'READ GUIDANCE' } },
+    { name: 'bash', description: 'base bash', execute() {}, guidance: { section: 'tool:bash', order: 'TOOL_GUIDANCE', text: 'BASH GUIDANCE' } },
+  ]
+  const targetDefs = [
+    { name: 'read', description: 'target read', execute() {} },
+    { name: 'edit', description: 'target edit', execute() {}, guidance: { section: 'tool:edit', order: 'TOOL_GUIDANCE', text: 'EDIT GUIDANCE' } },
+  ]
+  const baseAssembly = {
+    variables: {},
+    sections: [
+      { name: 'tool:read', text: 'READ GUIDANCE' },
+      { name: 'tool:bash', text: 'BASH GUIDANCE' },
+      { name: 'deployment:persona-prefix', text: 'BASE PERSONA' },
+    ],
+  }
+  const targetAssembly = {
+    variables: { model: 'DEMO' },
+    sections: [{ name: 'deployment:persona-prefix', text: 'MINIMAL PERSONA {{model}}' }],
+  }
+  const injections = []
+  const routes = []
+  const handlers = new Map()
+  const warnings = []
+  const leases = []
+  const pluginTools = new Map()
+  const agentRegistered = new Map()
+  const restrictions = []
+  const shadows = []
+  let agent
+  const agentCtx = {
+    tools: {
+      register(definition) {
+        agentRegistered.set(definition.name, definition)
+        return () => { agentRegistered.delete(definition.name) }
+      },
+      restrict(filter) {
+        restrictions.push(filter)
+        return () => {
+          const index = restrictions.indexOf(filter)
+          if (index >= 0) restrictions.splice(index, 1)
+        }
+      },
+    },
+    systemPrompt: {
+      section(section) {
+        shadows.push(section)
+        return () => {
+          const index = shadows.indexOf(section)
+          if (index >= 0) shadows.splice(index, 1)
+        }
+      },
+    },
+  }
+  agent = {
+    id: sessionId,
+    ctx: agentCtx,
+    session: { id: sessionId },
+    status: 'idle',
+    inject(message) { injections.push(message) },
+  }
+  const ctx = {
+    effect(fn) { const off = fn(); if (typeof off === 'function') this._offs.push(off); return off },
+    _offs: [],
+    on(event, handler) {
+      const list = handlers.get(event) ?? []
+      list.push(handler)
+      handlers.set(event, list)
+      return () => { const next = (handlers.get(event) ?? []).filter((fn) => fn !== handler); handlers.set(event, next) }
+    },
+    logger: { warn: (message) => warnings.push(String(message)) },
+    agents: {
+      get: (id) => (id === sessionId ? agent : undefined),
+      turnBoundaryOf: (session) => {
+        assert.equal(session, agent.session)
+        return { openTurnStartSeq: state.boundary }
+      },
+    },
+    agentPresets: {
+      list: async () => [{ id: 'standard', name: 'standard' }, { id: 'minimal', name: 'minimal' }],
+      resolve: async (id) => {
+        if (id === undefined || id === 'standard') return { id: 'standard' }
+        if (id === 'minimal') return { id: 'minimal' }
+        throw new Error('Unknown agent preset: ' + String(id))
+      },
+      acquireScope: async (id) => {
+        const lease = { id, key: 'scope:' + id, disposed: false, async [Symbol.asyncDispose]() { lease.disposed = true } }
+        leases.push(lease)
+        return lease
+      },
+      presetForSession: (session) => (session === agent.session ? state.recorded : null),
+      composedPreset: () => state.recorded,
+      readDocument: async (id) => ({ agentPreset: id, name: id, content: 'plugins:\n  - name: demo' }),
+    },
+    sessionProjections: { stateOf: (_session, key) => (key === 'agentPreset' ? state.recorded : undefined) },
+    tools: {
+      register(definition) {
+        pluginTools.set(definition.name, definition)
+        return () => { pluginTools.delete(definition.name) }
+      },
+      getAll(scope) {
+        if (scope === 'scope:minimal') return targetDefs
+        if (scope === 'scope:standard') return baseDefs
+        if (scope === agent) return baseDefs
+        return []
+      },
+    },
+    systemPrompt: {
+      assemble: async ({ scope }) => (scope === 'scope:minimal' ? targetAssembly : baseAssembly),
+      getSectionOrder: () => 10,
+    },
+    webServer: {
+      getOrigin: () => 'http://127.0.0.1:1',
+      register(route) { routes.push(route); return () => {} },
+    },
+  }
+  apply(ctx)
+  return {
+    ctx, agent, state, sessionId, injections, warnings, pluginTools, leases, routes,
+    agentRegistered, restrictions, shadows,
+    async load(id) {
+      return pluginTools.get('load_agent_preset').execute({ id, description: 'test load' }, { agent })
+    },
+    async unload() {
+      return pluginTools.get('unload_agent_preset').execute({ description: 'test unload' }, { agent })
+    },
+    async list() {
+      return pluginTools.get('list_agent_presets').execute({ description: 'test list' }, { agent })
+    },
+    emit(event, ...args) { for (const handler of handlers.get(event) ?? []) handler(...args) },
+    dispose() { for (const off of this.ctx._offs.splice(0).reverse()) off() },
+  }
+}
+
+const settle = () => new Promise((resolve) => setImmediate(resolve))
+const overlayFile = () => join(dshHome, 'plugin-data', 'dsh-readable-preset.json')
+function overlaySessions() {
+  if (!existsSync(overlayFile())) return {}
+  const parsed = JSON.parse(readFileSync(overlayFile(), 'utf8'))
+  return parsed.version === 2 ? parsed.sessions : {}
+}
+
+test('loading at a turn boundary overlays tools only, keeps guidance sections, and appends the persona to the tail', async () => {
+  const h = createHost()
+  try {
+    assert.deepEqual([...h.pluginTools.keys()].sort(), ['list_agent_presets', 'load_agent_preset', 'unload_agent_preset'])
+
+    const result = await h.load('minimal')
+    assert.equal(h.state.boundary, null)
+    assert.match(result.text, /applied at this turn boundary/)
+    assert.match(result.text, /Tools added \(1\): edit/)
+    assert.match(result.text, /Tools removed \(1\): bash/)
+    assert.match(result.text, /tools-only overlay/)
+    assert.match(result.text, /<agent-preset id="minimal"/)
+
+    // Target tool definitions are registered without their guidance; the base
+    // mode's tools that the target lacks are hidden through restrict.
+    assert.deepEqual([...h.agentRegistered.keys()].sort(), ['edit', 'read'])
+    assert.equal(h.agentRegistered.get('read').description, 'target read')
+    assert.equal('guidance' in h.agentRegistered.get('edit'), false)
+    assert.deepEqual(h.restrictions, [{ deny: ['bash'] }])
+
+    // The base mode's tool-guidance prompt sections are kept verbatim (no
+    // retirement) and the target's guidance is not added.
+    assert.deepEqual(h.shadows.map((section) => section.name).sort(), ['tool:bash', 'tool:read'])
+    assert.equal(h.shadows.find((section) => section.name === 'tool:read').text, 'READ GUIDANCE')
+    assert.equal(h.shadows.find((section) => section.name === 'tool:bash').text, 'BASH GUIDANCE')
+    assert.equal(h.shadows.every((section) => section.interpolate === false), true)
+    assert.equal(h.shadows.every((section) => section.order === 10), true)
+
+    // Persona is appended as new conversation content (a user message), not
+    // written into any system prompt section.
+    assert.equal(h.injections.length, 1)
+    const notice = h.injections[0]
+    assert.equal(notice.role, 'user')
+    assert.equal(notice.source.kind, 'readable-preset')
+    assert.equal(notice.source.form, 'notice')
+    assert.match(notice.content[0].text, /system prompt \(persona and tool guidance\) were NOT changed/)
+    assert.match(notice.content[0].text, /MINIMAL PERSONA DEMO/)
+    assert.match(notice.content[0].text, /<persona-prompt>/)
+
+    const activeLease = h.leases.filter((entry) => entry.id === 'minimal' && !entry.disposed).at(-1)
+    assert.ok(activeLease, 'the target scope lease is held while the overlay is applied')
+    assert.equal(overlaySessions()[h.sessionId], 'minimal')
+
+    const listed = await h.list()
+    assert.match(listed.text, /overlaid with the capabilities of "minimal"/)
+    assert.match(listed.text, /- minimal — minimal \[loaded\]: 2 tools/)
+    assert.match(listed.text, /- standard — standard \[default, recorded\]: 2 tools/)
+    assert.match(listed.text, /tools-only overlay at a turn boundary/)
+  } finally {
+    h.dispose()
+  }
+})
+
+test('a change requested during a turn waits for the boundary, then applies tools and appends context', async () => {
+  const h = createHost()
+  try {
+    h.state.boundary = 5
+    h.agent.status = 'running'
+    const scheduled = await h.load('minimal')
+    assert.match(scheduled.text, /scheduled for the next turn boundary/)
+    assert.equal(h.agentRegistered.size, 0, 'no tool is changed inside the running turn')
+    assert.equal(h.restrictions.length, 0)
+    assert.equal(h.shadows.length, 0)
+    assert.equal(h.injections.length, 0, 'the persona is not appended inside the running turn')
+    assert.equal(overlaySessions()[h.sessionId], undefined)
+    const pendingList = await h.list()
+    assert.match(pendingList.text, /pending request will overlay the capabilities of "minimal"/)
+
+    h.emit('session/event', h.agent.session, { type: 'turn/end' })
+    await settle()
+    assert.deepEqual([...h.agentRegistered.keys()].sort(), ['edit', 'read'])
+    assert.deepEqual(h.restrictions, [{ deny: ['bash'] }])
+    assert.equal(h.shadows.length, 2)
+    assert.equal(h.injections.length, 1)
+    assert.match(h.injections[0].content[0].text, /MINIMAL PERSONA DEMO/)
+    assert.equal(overlaySessions()[h.sessionId], 'minimal')
+
+    // A new running turn: unload is scheduled and applied only at its boundary.
+    h.state.boundary = 7
+    const unload = await h.unload()
+    assert.match(unload.text, /will be removed at the next turn boundary/)
+    assert.equal(h.agentRegistered.size, 2, 'the overlay is still applied during the running turn')
+    assert.equal(h.restrictions.length, 1)
+    assert.equal(h.injections.length, 1)
+    const pendingUnload = await h.list()
+    assert.match(pendingUnload.text, /pending request will remove the capability overlay/)
+
+    h.emit('session/event', h.agent.session, { type: 'turn/end' })
+    await settle()
+    assert.equal(h.agentRegistered.size, 0)
+    assert.equal(h.restrictions.length, 0)
+    assert.equal(h.shadows.length, 0)
+    assert.equal(h.injections.length, 2)
+    assert.match(h.injections[1].content[0].text, /capability overlay from Agent preset "minimal" was removed/)
+    assert.match(h.injections[1].content[0].text, /system prompt were never changed/)
+    assert.equal(overlaySessions()[h.sessionId], undefined)
+    assert.equal(h.leases.filter((entry) => entry.id === 'minimal' && !entry.disposed).length, 0)
+  } finally {
+    h.dispose()
+  }
+})
+
+test('a platform preset selection supersedes an applied capability overlay', async () => {
+  const h = createHost()
+  try {
+    await h.load('minimal')
+    assert.equal(h.agentRegistered.size, 2)
+    assert.equal(overlaySessions()[h.sessionId], 'minimal')
+    assert.equal(h.injections.length, 1)
+
+    h.emit('session/event', h.agent.session, { type: 'agent-preset/selected' })
+    await settle()
+    assert.equal(h.agentRegistered.size, 0)
+    assert.equal(h.restrictions.length, 0)
+    assert.equal(h.shadows.length, 0)
+    assert.equal(overlaySessions()[h.sessionId], undefined)
+    assert.equal(h.injections.length, 1, 'the platform selection itself appends no plugin notice')
+    assert.match(h.warnings.at(-1) ?? '', /dropped the capability overlay/)
+  } finally {
+    h.dispose()
+  }
+})
+
+test('loading the recorded mode while an overlay is applied removes the overlay instead of crashing', async () => {
+  const h = createHost()
+  try {
+    await h.load('minimal')
+    assert.equal(h.agentRegistered.size, 2)
+    const result = await h.load('standard')
+    assert.match(result.text, /Overlaid capabilities from Agent preset "minimal"|capabilities from "minimal"/)
+    assert.match(result.text, /removed at this turn boundary/)
+    assert.equal(h.agentRegistered.size, 0)
+    assert.equal(h.restrictions.length, 0)
+    assert.equal(h.shadows.length, 0)
+    assert.equal(h.injections.length, 2)
+    assert.match(h.injections[1].content[0].text, /capability overlay from Agent preset "minimal" was removed/)
+    assert.equal(overlaySessions()[h.sessionId], undefined)
+  } finally {
+    h.dispose()
+  }
+})

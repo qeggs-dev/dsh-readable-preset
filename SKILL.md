@@ -1,9 +1,9 @@
 ---
 name: dsh-readable-preset
-description: 读取 DSH 的会话模式（AgentPreset）并在会话标题栏提供模式菜单：会话仍可选时把模式应用到当前会话，模式已固定时以该模式新建任务。
+description: 在 DSH 0.4.1+ 的运行中会话上按轮次边界加载/卸载预设的能力覆盖层：只替换工具集（系统提示词与工具 guidance 保持不变），并把目标预设的 persona 追加到会话尾部作为新上下文。
 ---
 
-# 可读预设（会话模式）
+# 可读预设（能力覆盖层）
 
 ## 1. 安装插件
 
@@ -13,22 +13,27 @@ plugin_manager install_bundle  target = <本仓库目录>
 
 行 id 必须是 `readable-preset`；包要求 DSH `^0.4.1-alpha.2`。装完重启 DSH（Host 半在宿主进程里被缓存）。刷新页面即可看到新的 Client 半。
 
-## 2. 新范式
+## 2. 机制
 
-- 模式是**任务级**属性：`agentPresetSelectable` 为 `unrecorded` / `recorded` / `started`；首轮在记录的预设下 `turn/start` 后变为 `started`，之后永久固定。
-- 平台只有 `agentPresets.select`，**没有**运行时覆盖层（`recompose` 已移除）；`unload_agent_preset` 这类概念不存在。
-- 本插件不再提供 `load_agent_preset` / `unload_agent_preset` 模型工具。模型只有只读的 `list_agent_presets`。
+- DSH 0.4.1 的会话模式记录被平台锁住（已开始第一轮的会话不能 `select`）；本插件不切换模式，只在 Agent 作用域上**覆盖工具集**：
+  - 目标预设的工具定义注册到该 Agent，目标没有的原模式工具用 `restrict` 隐藏；
+  - 目标工具的 `guidance` 不注入，原模式的 `guidance` 段按原文保留 → 系统提示词（含工具 guidance）逐段不变，前缀缓存不受 persona/instructions 影响；
+  - 目标预设的 persona 提示词作为新的 user 上下文通过 `agent.inject()` 追加到会话尾部。
+- 工具变更在**轮次边界**应用：运行中调用会排到 `turn/end`（`turn/start` 兜底）；当前轮工具集不变，下一轮起生效。persona 上下文也在边界才追加。
+- 会话记录的模式、平台标签、`session_info` 不变；覆盖层目标由插件存在 version 2 记录里，`agent/created` 时重放（persona 已在日志中，不重复注入）。fork/子会话不继承。
+- `run_code` 的程序化根（PTC/PPTC）与原生工具根之间不能通过覆盖层相切，调用会得到明确错误并建议新建任务。
 
 ## 3. 验收
 
-1. 任意会话的标题栏 AgentPreset 标签右侧出现 `+`；点开列出全部声明模式（含 `standard` / `minimal` 等被选择器隐藏的模式）与工具数。
-2. **仍可选的会话**（新任务、或尚无记录模式的会话）：菜单提示「选择一个模式用于当前会话；首轮开始后模式固定」。点一项 → 走平台 `agentPresets.select`，会话日志出现 `agent-preset/selected`；下一轮请求的工具集与 persona 随模式变化。
-3. **模式已固定的会话**（首轮已开始）：菜单提示「当前会话的模式已固定；选择模式会新建任务并使用该模式」。点一项 → 通过 `uiWorkspace.startSession({ agentPreset })` 打开一个使用该模式的新任务；当前会话不变。
-4. 让模型调用 `list_agent_presets`：返回全部声明模式、工具数/工具名、默认与当前模式；结果明确说明该工具只读、模式在首轮后固定。工具清单中没有 `load_agent_preset` / `unload_agent_preset`。
+1. 任意会话标题栏 AgentPreset 标签右侧出现 `+`；菜单列出全部声明模式，行显示 `id（可读名称）`（如 `minimal（极简模式）`、`standard（传统模式）`、`ptc（智能体模式）`、`chat（聊天模式）`），并带工具数。
+2. 运行中调用 `load_agent_preset`（或点菜单）：工具集**本轮不变**，结果说「排程到下一个轮次边界」；`list_agent_presets` 显示 pending。收到 `turn/end` 后，下一轮工具集变为目标预设的工具（新增/移除），系统提示词段不变；会话日志出现带 `[readable-preset]` 的 `agent/inbox/spliced`，含目标 persona 的 `<persona-prompt>`。
+3. `unload_agent_preset`（或点已加载胶囊）：下一轮边界恢复记录模式的工具集，并追加撤回说明；`list_agent_presets` 不再显示 loaded/pending。
+4. 会话记录的模式与平台标签全程不变；`agent-preset/selected` 不新增（除非平台自己选了新会话模式——那会丢弃覆盖层）。
+5. 待边界期间调用 `unload` 或新 `load` 以最后一次为准；平台选择新会话模式会清除覆盖层。
 
 ## 4. 失败排查
 
 - 控件不出现：确认 Host 进程里有这个会话、`client.js` 已随页面加载；刷新页面。
-- 菜单一直「加载中」或显示失败：`GET /readable-preset/presets` 没有返回；检查 Host 半是否加载、`webServer` 是否可用；菜单里有「重试」。
-- 点选后提示被拒绝：把提示当作平台 `agentPresets.select` 的原始原因（例如 `agent-preset/locked`——会话在菜单打开期间已开始首轮）。之后菜单会按新状态显示「新建任务」分支。
-- 版本不兼容：DSH 0.4.1-alpha.2 以下没有本插件用的会话模式 API；本包用 `engines.dsh` 拒绝加载。
+- 菜单一直「加载中」或显示失败：`GET /readable-preset/presets` 没有返回；检查 Host 半是否加载；菜单里有「重试」。
+- `load_agent_preset` 报 PTC/PPTC 根错误：当前模式或目标模式使用程序化工具根（`run_code`），覆盖层不支持；新建使用该模式的任务。
+- 覆盖层应用失败：看 DSH 日志里的 `readable-preset: could not apply the capability overlay ...`；通常是目标工具与 Agent 作用域已有注册重名，插件会回滚并保持原工具集。

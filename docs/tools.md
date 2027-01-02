@@ -1,46 +1,45 @@
 # 工具
 
-插件只注册一个模型工具：`list_agent_presets`（**只读**）。新范式下没有 `load_agent_preset` 或 `unload_agent_preset`。
+三个工具共用同一组操作符号：`list_agent_presets`（只读名单）、`load_agent_preset`（在轮次边界加载能力覆盖层 + 追加 persona 上下文）、`unload_agent_preset`（在轮次边界移除覆盖层 + 追加撤回说明）。
 
 ## `list_agent_presets`
 
-列出本 profile 声明的全部会话模式（含被平台选择器隐藏的 `standard` / `minimal`），每个模式的工具数与工具名、描述、默认标记，以及当前会话的模式与可选性。
-
 参数：`description`（必填，一句话说明为何需要名单，用于合规记录）。
 
-结果（`text`）：
+输出 `text`：
 
-```
-Purpose: <description>
+- `Agent presets: N declared in this profile.`
+- 当前会话的记录模式；若已覆盖则说明「recorded mode is X; its tool set is currently overlaid with the capabilities of Y. The recorded mode and system prompt are unchanged.」
+- 若有 pending：`A pending request will overlay the capabilities of "Y" at the next turn boundary.` 或 `A pending request will remove the capability overlay at the next turn boundary.`
+- 覆盖层语义说明（工具在轮次边界替换、系统提示词不动、persona 追加尾部、记录模式不变、重新创建时重放、fork 不继承、PTC/PPTC 根不支持）。
+- 每个模式一行：`- <id> — <name> [default|loaded|recorded|pending]: N tools`，随后描述与工具名清单。
 
-Agent modes declared in this profile: 5.
-This session's mode is "standard".
-A mode is the AgentPreset a task runs. It is chosen before the session's first turn; a turn started under a
-recorded mode fixes it for the rest of the session, and the registry then refuses a switch with
-agent-preset/locked. This tool only reads. To use a different mode, the user picks it from the session
-header mode menu (or the session-mode picker): a session whose mode is not fixed yet takes the choice, and
-a started session gets a new task in that mode.
+## `load_agent_preset`
 
-- ptc — ptc [default]: 1 tools
-  run_code
-- standard — standard [current]: 215 tools
-  ...
-```
+参数：`id`（`list_agent_presets` 中的模式 id）、`description`（必填）。
 
-- 当前会话没有记录模式时，用 `agentPresets.composedPreset(agent.ctx)` 读它正在运行的组装，并在文本里注明「记录里还没有模式」。
-- 记录与组装都读不到时写 `This session runs no recorded or composed mode.`。
-- 激活失败的模式写 `UNAVAILABLE (<诊断>)`，不会让工具抛错。
+行为：
 
-### 为什么没有切换工具
+1. `resolve(id)` 并校验可运行；已有覆盖层目标相同且无 pending → 返回「already in effect」。
+2. 捕获/复用基线快照；异步准备目标工具定义、persona 文本、目标预设计算 scope（lease 由覆盖层持有）。
+3. 空闲边界：立即同步应用工具覆盖并注入 persona 上下文，状态 `applied`。
+   运行中：只排程，状态 `scheduled`；`turn/end` 时应用并注入。
+4. 返回文本包含：`applied at this turn boundary` 或 `scheduled for the next turn boundary`、`Tools added/removed` 列表、目标工具总数与清单、persona 是否（将）追加、持久化是否成功、以及目标预设的声明全文 `<agent-preset id="...">`。文本明确说明这是 tools-only overlay、系统提示词与记录模式不变。
 
-模型工具只在轮次内执行；带记录模式的会话在首轮 `turn/start` 时即 `agent-preset/locked`。把一次注定失败的选择暴露给模型没有意义。换模式是用户动作：菜单或平台选择器在会话仍可选时调用 `agentPresets.select`；会话已固定时用「以此模式新建任务」（`uiWorkspace.startSession({ agentPreset })`）。
+错误：未知/损坏预设、`id` 为空、基线或目标为 PTC/PPTC 根（`run_code`）→ 明确报错。
 
-## Host 端只读名单路由
+## `unload_agent_preset`
 
-`GET /readable-preset/presets`（非 GET 返回 405）返回：
+参数：`description`（必填）。
 
-```json
-{ "ok": true, "presets": [{ "id": "minimal", "name": "minimal", "description": "", "isDefault": false, "toolCount": 182 }] }
-```
+- 无覆盖层且无 pending → 无操作（`nothing`）。
+- 有覆盖层/ pending → 在下一个轮次边界释放目标工具注册、`restrict`、guidance 阴影与原 lease；追加撤回说明（`capability overlay from Agent preset "X" was removed ... system prompt were never changed`）；删除持久化记录。
+- 覆盖层活跃时模型回到会话记录模式的工具集（原工具与原 guidance 重新可见）。
 
-包含全部声明模式（隐藏的也在内），供标题栏菜单显示。读失败时 `{ "ok": false, "error": "..." }`，菜单显示失败与「重试」。这是只读路由；没有 token/apply/events/state 之类的写入或推送通道。
+## HTTP 端点（Client 菜单/状态）
+
+- `GET /readable-preset/presets` — 只读名单（全部声明模式、工具数、默认/损坏）。
+- `GET /readable-preset/state?sessionId=` — `{ok, baseline, current, loaded, pending, api:'overlay'}`。
+- `GET /readable-preset/events?sessionId=` — SSE，初始快照 + 状态变化时推送同一状态 payload。
+- `GET /readable-preset/token` — 一次性 token。
+- `POST /readable-preset/apply`（header `x-dsh-readable-preset: token`）— `{sessionId, action:'load'|'unload', id?}`，与模型工具共用排队/轮次边界/覆盖层操作，响应返回 `result` 与 live state。

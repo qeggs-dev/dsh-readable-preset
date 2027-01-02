@@ -1,39 +1,60 @@
-# 语义与边界（会话模式新范式）
+# 语义与边界（能力覆盖层）
 
-## 模式是任务级属性
+## 为什么不切模式
 
-DSH 0.4.1（含 alpha.2）把 AgentPreset 当作**会话模式**：
+DSH 0.4.1 起，AgentPreset 是任务级**会话模式**：`agentPresetSelectable` 为 `unrecorded` / `recorded` / `started`，已有轮次在记录的预设下启动后 `agentPresets.select` 永久 `agent-preset/locked`；`recompose` 已移除。整棵预设切换会换掉系统提示词（persona、agent-instructions 等）和工具集，让下一请求与前缀缓存脱节。
 
-- 注册表维护 `agentPreset` 投影（会话日志记录的预设）与 `agentPresetSelectable` 投影：`unrecorded`（没有记录模式）、`recorded`（有记录但还没有轮次在该模式下开始）、`started`（已在该模式下开始过一轮）。客户端看到的 `agentPresetSelectable` 是布尔视图：`state !== 'started'`。
-- `agentPresets.select(agent, id)` 是唯一的选择 API：有轮次正在运行（`openTurnStartSeq !== null`），或 `agentPresetSelectable === 'started'` 时，以 `agent-preset/locked` 拒绝；允许时先绑定新组装、发 `tools/change`、再向会话日志追加 `agent-preset/selected`。没有记录模式的会话在任何轮次历史之后仍保持可选，直到有人记录了模式并在其下开始一轮。
-- 0.4.1 已移除 `recompose`；没有运行时覆盖层可加载或卸载。旧运行时留下的插件覆盖层文件不再被读取。
+本插件不改记录的模式，只做**作用域内工具覆盖**，并在轮次边界应用。
 
-## 插件做什么、不做什么
+## 覆盖层做了什么
 
-插件只**读**模式并帮助用户做任务级选择，不拥有任何写入通道：
+在 `agent/ctx` 这个 Agent 作用域上：
 
-- 模型工具 `list_agent_presets`：用 `agentPresets.list()` 读全部声明模式（包括选择器隐藏的 `standard`（`availability: legacy`）与 `minimal`（`availability: hidden`））、每个模式的工具名（`acquireScope` + `tools.schemas/getAll`）、默认标记；用 `presetForSession` / `composedPreset` 读当前会话模式。**只读**，没有切换能力。
-- 客户端菜单：每次打开时 `GET /readable-preset/presets` 取全量名单（含隐藏模式与工具数）。会话状态来自平台 `ctx.sessions` 的会话摘要（`projectionValues.agentPreset` / `agentPresetSelectable`）。
-  - `agentPresetSelectable === true` → 点选调用 `ctx.remote.agentPresets.select(sessionId, id)`，即平台的记录式选择；成功后下一轮请求的工具集与 persona 随模式变化。
-  - 否则（会话模式已固定）→ 点选调用 `ctx.uiWorkspace.startSession(undefined, { agentPreset: id })`，按当前/最近工作区新建一个使用该模式的任务；当前会话不变。
+1. **捕获基线**（首次覆盖前）：`ctx.tools.getAll(agent)` 的可见工具；`systemPrompt.assemble({ session, scope: agent })` 里每个原工具 `guidance` 段的最终文本与顺序。
+2. **准备目标**（异步，可在运行中做）：`agentPresets.resolve(id)` 规范化目标；`agentPresets.acquireScope(id)` 借到目标预设计算的 scope；`ctx.tools.getAll(lease.key)` 取目标预设可见的工具定义；`systemPrompt.assemble({ session, scope: lease.key })` 取 `deployment:persona-prefix` / `deployment:persona-suffix` 并插值出 persona 提示词。lease 由覆盖层持有，卸载/释放时归还。
+3. **边界同步应用**（`applyCapability`）：
+   - 把目标工具定义（去掉 `guidance`）通过 `agent.ctx.tools.register()` 注册到 Agent 作用域；
+   - 用 `agent.ctx.tools.restrict({ deny: 基线工具中目标没有的名字 })` 隐藏原模式多出来的工具；
+   - 把步骤 1 捕获的原模式 `guidance` 段用 `agent.ctx.systemPrompt.section()` 以相同 name/order/文本重新挂载（`interpolate:false`），这样隐藏/替换工具不会退休或改写这些系统提示词段；目标工具的 guidance 不出现。
+4. **补发上下文**：`agent.inject(createUserMessage({ content: [text], source: { kind: 'readable-preset', form: 'notice', ... } }))`。内容是能力变化说明 + 目标 persona（`<persona-prompt>`）；它落成 `agent/inbox/spliced`，在边界后的下一步进入上下文。
 
-## 为什么没有模型切换工具
+因此：**系统提示词（persona、instructions 与原工具 guidance）逐段保持原样；只有模型可见的工具声明变了；persona 文案作为新内容追加在会话尾部。**
 
-模型工具只在轮次内执行。带记录模式的会话在第一轮 `turn/start` 时 `openTurnStartSeq` 非空、随后投影变为 `started`，所以 `select` 在工具执行时必然 `agent-preset/locked`。0.4.1 上「在运行中的会话里换模式」不是平台提供的可能，卖一个永远失败的工具只会误导模型。插件的答案是：**换模式 = 新任务**；由用户从标题栏菜单或平台自带的会话模式选择器操作。
+## 轮次边界
 
-## 为什么不再有 SSE / 覆盖层状态
+`atBoundary(ctx, agent)` 用 `ctx.agents.turnBoundaryOf(agent.session).openTurnStartSeq === null` 判断没有打开中的轮次。
 
-旧插件的状态是「当前组装 ≠ 会话记录的预设」的覆盖层 loadedness，需要观察 `tools/change` / `agent-preset/selected` 并用 SSE 推给界面。新范式没有覆盖层：模式就是会话记录的模式，`agentPresetSelectable` 由平台投影给出、经会话列表公开给客户端。菜单只在打开时读一次名单，当前模式/可选性直接取自会话摘要；没有轮询、没有自建 token、没有写入用 HTTP 路由。
+- 空闲时请求：准备完成后若仍在边界，立即同步应用并注入。
+- 运行中请求：只准备并排程（`pending`），不注册/不注入；在 `session/event` 的 `turn/end` 时同步应用；`turn/start` 作为兜底再检查一次。
+- 同一会话的操作按队列串行（工具调用与菜单 POST 共用）。新的请求会取消旧的 pending（释放其 lease）；已应用覆盖层切换目标时先释放旧覆盖层再应用新的。
+- 平台产生 `agent-preset/selected` 事件（`select` 成功）时，覆盖层与 pending 会被丢弃并忘记持久化记录：平台记录的新模式优先。
 
-## 隐藏模式与默认选择器
+## 持久化
 
-- 平台选择器按 `availability` 隐藏 `standard`（`legacy`，除非 `legacyEnabled`）与 `minimal`（`hidden`）；`agentPresets.list()` 仍返回全部声明，本插件的菜单与 `list_agent_presets` 也列出全部，并在菜单里可直接选它们。
-- `select` 不检查 `availability`，所以在可选会话上选隐藏模式是可行的；一旦模式固定同样会被 `agent-preset/locked` 拒绝。
-- `cordis` 是 `standard` 的别名（没有显式 `cordis` 声明时由注册表规范化）；当前会话显示/记录的是规范化后的 `standard`。
+`$DSH_HOME/plugin-data/dsh-readable-preset.json` 现在是 `{"version":2,"sessions":{sessionId: presetId}}`；旧 version 1（运行时覆盖层时代）记录被忽略、不会复活。
 
-## 已知边界
+覆盖层在应用时写入，卸载或平台选模式时删除。`agent/created`（含重启后恢复）若发现记录，会重新准备并应用**工具覆盖层**；persona 上下文已在会话日志里，不重复注入。fork 的子会话没有自己的记录，不继承覆盖层。预留的 `lease` 作用域在恢复时同样由覆盖层持有。
 
-- 不支持 ≤0.4.0：`engines.dsh` 声明 `^0.4.1-alpha.2`，没有双代兼容代码。
-- `list_agent_presets` 与名单位于 Host 进程；会话未加载到 Host 时（例如已归档）菜单不会渲染（平台槽位本身也不会给这个会话渲染标题栏）。
-- 新建任务动作落到当前/最近工作区；没有工作区时平台会按自己的提示处理。
-- 菜单里的 `+` 仍 portal 到 `document.body` 以避开标题簇的 `overflow: clip`（与旧实现相同；`react-dom` 种子缺失时退回原地渲染）。
+## 与平台模式选择的关系
+
+- `load_agent_preset` 不改 `agent-preset/selected`，会话的记录模式、标题栏平台标签、`session_info.agentPreset` 保持不变——与旧插件覆盖层语义一致。
+- 可以在仍可选的会话（首轮前/未记录模式的会话）上使用覆盖层；之后平台自己的 `select` 若成功，会盖掉覆盖层（见上）。
+- 不提供 `switch_agent_preset`（preset-switch 插件已退役）。切记录模式仍只有平台选择器/新建任务。
+
+## 为什么需要重新挂载原 guidance
+
+`ctx.tools.register()` 会把工具的 `guidance` 一起注册成系统提示词段，且 guidance 段只在查看方作用域解析到该工具定义时渲染；`restrict` 或更近的同名定义会隐藏该段并写入退休提示。若直接按目标工具集增删，系统提示词会变。覆盖层因此：
+
+- 目标工具去掉 `guidance` 后注册（不加新段）；
+- 基线的 guidance 段用原文本在 Agent 作用域覆盖挂载（保持渲染文本不变）。
+
+代价：原模式 guidance 可能提到已被隐藏的工具，而新工具没有自己的 guidance 提示。这是"不碰提示词（保缓存）"的直接结果；如果希望 guidance 跟随工具集变化，需要另一套策略（会修改系统提示词）。
+
+## 已知限制
+
+- 只支持**原生工具根**之间切换。基线或目标的可见工具里出现 `run_code`（PTC/PPTC 的程序化根）时，准备阶段就抛错并说明新建任务。
+- 重新注册的目标工具是目标预设作用域里的 ToolDefinition 对象（复制去掉 guidance）。工具定义若依赖其注册作用域的私有服务，仍通过其原始 execute 闭包工作；目标预设的 scope 由 lease 保持挂载。
+- 原模式的工具 guidance 保持原文；目标工具的 guidance 不注册（见上）。
+- persona 上下文一旦追加就在历史中；卸载只能追加撤回说明，不能删旧消息。
+- 覆盖层不改变记录模式；平台选择新会话模式会使覆盖层失效。fork/子会话不继承。
+- 仍未支持 ≤0.4.0（`engines.dsh` 要求 `^0.4.1-alpha.2`）。

@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Readable Presets",
-    "description": "Reads AgentPresets as session modes: lists every declared mode with its tools, applies a mode to a still-selectable session through agentPresets.select, and starts a new task in that mode once the session's mode is fixed."
+    "description": "Loads an AgentPreset as a turn-boundary capability overlay on a live session: the target preset's tool set replaces the session's tools while the system prompt and its tool guidance stay untouched, and the target's persona prompt is appended to the conversation tail as new context."
   }
 }

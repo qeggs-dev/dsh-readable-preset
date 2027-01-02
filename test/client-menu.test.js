@@ -5,7 +5,6 @@ import { readFileSync } from 'node:fs'
 const clientUrl = new URL('../client.js', import.meta.url)
 const clientSource = readFileSync(clientUrl, 'utf8')
 
-/** Capture the Client module's loader registration. */
 let entry = null
 globalThis.window = { __ModuleLoader__: { load(value) { entry = value } } }
 await import(clientUrl.href + '?client-menu-test')
@@ -92,80 +91,95 @@ function collect(node, predicate, out = []) {
   return out
 }
 
+function byClass(tree, className) {
+  return collect(tree, (node) => typeof node.props?.className === 'string' && node.props.className.split(/\s+/).includes(className))
+}
+
+class FakeEventSource {
+  constructor(url) {
+    this.url = url
+    this.readyState = 0
+    this.listeners = new Map()
+    this.closed = false
+    FakeEventSource.instances.push(this)
+  }
+  addEventListener(type, listener) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set())
+    this.listeners.get(type).add(listener)
+  }
+  removeEventListener(type, listener) { this.listeners.get(type)?.delete(listener) }
+  close() { this.closed = true; this.readyState = 2 }
+  emit(type, event) { for (const listener of [...(this.listeners.get(type) ?? [])]) listener(event) }
+  sendState(payload) { this.readyState = 1; this.emit('state', { type: 'state', data: JSON.stringify(payload) }) }
+}
+FakeEventSource.instances = []
+
+function createBrowser() {
+  const listeners = new Map()
+  const add = (type, fn) => { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn) }
+  const remove = (type, fn) => listeners.get(type)?.delete(fn)
+  return {
+    window: {
+      EventSource: FakeEventSource,
+      innerWidth: 1200,
+      innerHeight: 800,
+      addEventListener: add,
+      removeEventListener: remove,
+      setTimeout: (fn) => { fn(); return 0 },
+      clearTimeout: () => {},
+    },
+    document: {
+      visibilityState: 'visible',
+      addEventListener: add,
+      removeEventListener: remove,
+    },
+  }
+}
+
+const T = {
+  namePtc: '智能体模式',
+  nameChat: '聊天模式',
+  nameStandard: '传统模式',
+  nameMinimal: '极简模式',
+  menuHint: 'HINT',
+  menuHintLoaded: 'HINT_LOADED',
+  menuHintPending: 'HINT_PENDING',
+  loadedTag: '已加载',
+  recordedTag: '会话模式',
+  pendingTag: '待生效',
+  defaultTag: '默认',
+}
+
 const ROSTER = {
   ok: true,
   presets: [
-    { id: 'ptc', name: 'Agent Mode', description: 'Programmatic tool calling', isDefault: true, toolCount: 1 },
-    { id: 'standard', name: 'Legacy', description: 'Every tool directly', isDefault: false, toolCount: 211 },
-    { id: 'minimal', name: 'Minimal', description: 'Fewer tools', isDefault: false, toolCount: 182 },
+    { id: 'ptc', name: 'ptc', description: '', isDefault: true, toolCount: 1 },
+    { id: 'standard', name: 'standard', description: '', isDefault: false, toolCount: 213 },
+    { id: 'minimal', name: 'minimal', description: '', isDefault: false, toolCount: 184 },
+    { id: 'review', name: '代码评审', description: '', isDefault: false, toolCount: 3 },
   ],
 }
 
-/** Mount the header component over a fake platform context. */
-function mountControl({ summary, selectResult, composedValue = 'minimal', fetchImpl } = {}) {
+/** Mount the header component with the fake SSE stream and roster endpoint. */
+function mountControl() {
   const hooks = createHooks()
   const instance = entry.factory((name) => (name === 'react' ? hooks.React : {}))
-  const listeners = new Set()
-  const sessionState = { ...summary }
-  const summaryObject = { id: 'sess-1', blank: false, projectionValues: sessionState }
-  const calls = { select: [], start: [], composed: [] }
-  const sessionStore = {
-    getSnapshot: () => ({ byId: { 'sess-1': summaryObject } }),
-    subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn) },
-  }
-  const ctx = {
+  let renderSlot = null
+  instance.apply({
     effect(fn) { const off = fn(); return off },
-    locale: {
-      register() { return () => {} },
-      bind() { return (key, params) => (params === undefined ? key : key + ' ' + JSON.stringify(params)) },
-    },
+    locale: { register() { return () => {} }, bind() { return (key) => T[key] ?? key } },
     slots: {
       inject(_name, fn) { fn() },
-      register(_options, render) { globalThis.__renderSlot = render; return () => {} },
+      register(_options, render) { renderSlot = render; return () => {} },
     },
-    sessions: { list: sessionStore },
-    remote: {
-      agentPresets: {
-        async select(sessionId, id) {
-          calls.select.push([sessionId, id])
-          if (typeof selectResult === 'function') return selectResult(sessionId, id)
-          return selectResult ?? { ok: true, value: id }
-        },
-        async composed(sessionId) {
-          calls.composed.push(sessionId)
-          return { ok: true, value: composedValue }
-        },
-      },
-    },
-    uiWorkspace: {
-      startSession(workspaceId, options) { calls.start.push([workspaceId, options]) },
-    },
-  }
-  instance.apply(ctx)
-  const renderSlot = globalThis.__renderSlot
+  })
   assert.equal(typeof renderSlot, 'function')
-
-  const previousFetch = globalThis.fetch
-  const fetchCalls = []
-  globalThis.fetch = async (url) => {
-    fetchCalls.push(String(url))
-    if (typeof fetchImpl === 'function') return fetchImpl(url)
-    return { ok: true, status: 200, json: async () => ROSTER }
-  }
-  const Root = (props) => {
-    const node = renderSlot(props)
-    return node.type(node.props)
-  }
+  const Root = (props) => { const node = renderSlot(props); return node.type(node.props) }
   const props = { sessionId: 'sess-1' }
-  let tree = hooks.render(Root, props)
   return {
-    tree: () => tree,
-    flush() { tree = hooks.render(Root, props); return tree },
-    fetchCalls,
-    calls,
-    sessionState,
-    notifySession() { for (const fn of [...listeners]) fn() },
-    restoreFetch() { globalThis.fetch = previousFetch },
+    render: () => hooks.render(Root, props),
+    renderAgain(tree) { return tree },
+    flush(tree) { return tree },
     unmount() { hooks.unmount() },
   }
 }
@@ -173,195 +187,77 @@ function mountControl({ summary, selectResult, composedValue = 'minimal', fetchI
 const settle = () => new Promise((resolve) => setImmediate(resolve))
 
 async function withBrowser(fn) {
-  const saved = { window: globalThis.window, document: globalThis.document }
-  const listeners = new Map()
-  const add = (type, fn) => { if (!listeners.has(type)) listeners.set(type, new Set()); listeners.get(type).add(fn) }
-  const remove = (type, fn) => listeners.get(type)?.delete(fn)
-  globalThis.window = {
-    innerWidth: 1200,
-    innerHeight: 800,
-    addEventListener: add,
-    removeEventListener: remove,
-  }
-  globalThis.document = {
-    addEventListener: add,
-    removeEventListener: remove,
-    body: {},
+  const saved = { window: globalThis.window, document: globalThis.document, fetch: globalThis.fetch }
+  const browser = createBrowser()
+  globalThis.window = browser.window
+  globalThis.document = browser.document
+  globalThis.fetch = async (url) => {
+    if (String(url).startsWith('/readable-preset/presets')) {
+      return { ok: true, json: async () => ROSTER }
+    }
+    return { ok: false, json: async () => ({ ok: false, error: 'not mocked: ' + String(url) }) }
   }
   try { return await fn() } finally {
     globalThis.window = saved.window
     globalThis.document = saved.document
+    globalThis.fetch = saved.fetch
   }
 }
 
-/** Open the menu and let the roster request settle. */
-async function openMenu(app) {
-  const add = collect(app.tree(), (node) => node.props?.className === 'drp-add')[0]
-  assert.ok(add, 'the header control renders')
-  add.props.onClick()
-  app.flush()
-  await settle()
-  await settle()
-  app.flush()
-}
-
-test('the client uses platform APIs and no longer owns the old overlay/SSE machinery', () => {
-  const instance = entry.factory(() => ({}))
-  assert.equal(clientSource.includes('EventSource'), false)
-  assert.equal(clientSource.includes('setInterval'), false)
-  assert.equal(clientSource.includes('drp-chip'), false)
-  assert.equal(clientSource.includes('/readable-preset/events'), false)
-  assert.equal(clientSource.includes('/readable-preset/apply'), false)
-  assert.equal(clientSource.includes('agentPresets.select'), true)
-  assert.equal(clientSource.includes('startSession'), true)
-  assert.ok(instance.inject.includes('remote:agentPresets'))
-  assert.ok(instance.inject.includes('uiWorkspace'))
-  assert.ok(instance.inject.includes('sessions'))
+test('the client still streams state and has no old select-only hint', () => {
+  assert.equal(clientSource.includes('EventSource'), true)
+  assert.equal(clientSource.includes('menuHintSelect'), false)
+  assert.equal(clientSource.includes('agent-preset/locked'), false)
+  assert.equal(clientSource.includes('nameMinimal'), true)
 })
 
-test('a selectable session applies the picked mode through agentPresets.select', async () => {
+test('menu rows show the id plus a readable name in parentheses', async () => {
   await withBrowser(async () => {
-    const app = mountControl({ summary: { agentPreset: 'standard', agentPresetSelectable: true } })
-    try {
-      await openMenu(app)
-      assert.match(findClass(app.tree(), 'drp-hint').children[0], /hintApply/)
-      const items = collect(app.tree(), (node) => node.props?.className === 'drp-item')
-      assert.equal(items.length, 3)
-      assert.equal(items[0].props['data-active'], 'false')
-      assert.equal(items[1].props['data-active'], 'true')
-      assert.equal(items[1].props.disabled, true, 'the current mode row is disabled while selectable')
-      assert.equal(items[2].props.disabled, false)
-
-      items[2].props.onClick()
-      await settle()
-      await settle()
-      app.flush()
-      assert.deepEqual(app.calls.select, [['sess-1', 'minimal']])
-      assert.equal(app.calls.start.length, 0)
-      assert.equal(findClass(app.tree(), 'drp-panel'), null, 'a successful pick closes the menu')
-    } finally {
-      app.unmount()
-      app.restoreFetch()
-    }
-  })
-})
-
-test('a started session starts a new task in the picked mode instead of trying to switch', async () => {
-  await withBrowser(async () => {
-    const app = mountControl({ summary: { agentPreset: 'standard', agentPresetSelectable: false } })
-    try {
-      await openMenu(app)
-      assert.match(findClass(app.tree(), 'drp-hint').children[0], /hintNewTask/)
-      const items = collect(app.tree(), (node) => node.props?.className === 'drp-item')
-      assert.equal(items[1].props.disabled, false, 'even the current mode can open another task')
-      assert.equal(items[2].props.disabled, false)
-      items[2].props.onClick()
-      await settle()
-      await settle()
-      app.flush()
-      assert.equal(app.calls.select.length, 0)
-      assert.deepEqual(app.calls.start, [[undefined, { agentPreset: 'minimal' }]])
-      assert.equal(findClass(app.tree(), 'drp-panel'), null)
-    } finally {
-      app.unmount()
-      app.restoreFetch()
-    }
-  })
-})
-
-test('a refused selection keeps the menu open and shows the reason', async () => {
-  await withBrowser(async () => {
-    const app = mountControl({
-      summary: { agentPreset: 'standard', agentPresetSelectable: true },
-      selectResult: { ok: false, error: { message: 'the session has already started' } },
+    FakeEventSource.instances = []
+    const hooks = createHooks()
+    let renderSlot = null
+    const instance = entry.factory((name) => (name === 'react' ? hooks.React : {}))
+    instance.apply({
+      effect(fn) { const off = fn(); return off },
+      locale: { register() { return () => {} }, bind() { return (key) => T[key] ?? key } },
+      slots: {
+        inject(_name, fn) { fn() },
+        register(_options, render) { renderSlot = render; return () => {} },
+      },
     })
-    try {
-      await openMenu(app)
-      const items = collect(app.tree(), (node) => node.props?.className === 'drp-item')
-      items[2].props.onClick()
-      await settle()
-      await settle()
-      app.flush()
-      assert.ok(findClass(app.tree(), 'drp-panel'), 'the menu stays open after a refusal')
-      const error = findClass(app.tree(), 'drp-error-inline')
-      assert.ok(error, 'the refusal is shown in the menu')
-      assert.match(JSON.stringify(error.children), /the session has already started/)
-      assert.equal(app.calls.start.length, 0)
-    } finally {
-      app.unmount()
-      app.restoreFetch()
-    }
+    const Root = (props) => { const node = renderSlot(props); return node.type(node.props) }
+    const props = { sessionId: 'sess-1' }
+    const render = () => hooks.render(Root, props)
+    let tree = render()
+    const source = FakeEventSource.instances[0]
+    assert.equal(source.url, '/readable-preset/events?sessionId=sess-1')
+    source.sendState({ ok: true, baseline: 'standard', current: 'standard', loaded: false, pending: null, api: 'overlay' })
+    tree = render()
+    const add = byClass(tree, 'drp-add')[0]
+    assert.ok(add)
+    add.props.onClick()
+    tree = render()
+    await settle()
+    await settle()
+    tree = render()
+
+    const names = byClass(tree, 'drp-name').map((node) => node.children[0])
+    assert.deepEqual(names, ['ptc（智能体模式）', 'standard（传统模式）', 'minimal（极简模式）', 'review（代码评审）'])
+    assert.equal(byClass(tree, 'drp-hint')[0].children[0], 'HINT')
+
+    source.sendState({ ok: true, baseline: 'standard', current: 'minimal', loaded: true, pending: null, api: 'overlay' })
+    tree = render()
+    assert.equal(byClass(tree, 'drp-chip').length, 1)
+    assert.equal(byClass(tree, 'drp-chip-name')[0].children[0], 'minimal（极简模式）')
+    assert.equal(byClass(tree, 'drp-hint')[0].children[0], 'HINT_LOADED')
+    const pills = byClass(tree, 'drp-pill').map((node) => node.children[0])
+    assert.ok(pills.includes('已加载'))
+    assert.ok(pills.includes('会话模式'))
+
+    source.sendState({ ok: true, baseline: 'standard', current: 'standard', loaded: false, pending: 'minimal', api: 'overlay' })
+    tree = render()
+    assert.equal(byClass(tree, 'drp-hint')[0].children[0], 'HINT_PENDING')
+    assert.ok(byClass(tree, 'drp-pill').map((node) => node.children[0]).includes('待生效'))
+    hooks.unmount()
   })
 })
-
-test('an unrecorded session reads its current mode from agentPresets.composed', async () => {
-  await withBrowser(async () => {
-    const app = mountControl({ summary: { agentPreset: null, agentPresetSelectable: true }, composedValue: 'minimal' })
-    try {
-      await openMenu(app)
-      await settle()
-      app.flush()
-      assert.deepEqual(app.calls.composed, ['sess-1'])
-      const current = findClass(app.tree(), 'drp-current')
-      assert.match(JSON.stringify(current.children), /Minimal/)
-      const items = collect(app.tree(), (node) => node.props?.className === 'drp-item')
-      assert.equal(items[2].props['data-active'], 'true', 'the composed mode marks the minimal row')
-    } finally {
-      app.unmount()
-      app.restoreFetch()
-    }
-  })
-})
-
-test('an old cordis session marks the canonical standard row as current', async () => {
-  await withBrowser(async () => {
-    const app = mountControl({ summary: { agentPreset: 'cordis', agentPresetSelectable: false } })
-    try {
-      await openMenu(app)
-      const items = collect(app.tree(), (node) => node.props?.className === 'drp-item')
-      assert.equal(items[1].props['data-active'], 'true', 'cordis resolves to standard when no explicit cordis mode exists')
-      const current = findClass(app.tree(), 'drp-current')
-      assert.match(JSON.stringify(current.children), /Legacy/)
-    } finally {
-      app.unmount()
-      app.restoreFetch()
-    }
-  })
-})
-
-test('a roster fetch failure shows a retry that fetches again', async () => {
-  await withBrowser(async () => {
-    let fail = true
-    const app = mountControl({
-      summary: { agentPreset: 'standard', agentPresetSelectable: false },
-      fetchImpl: async () => fail
-        ? { ok: true, status: 200, json: async () => ({ ok: false, error: 'roster refused' }) }
-        : { ok: true, status: 200, json: async () => ROSTER },
-    })
-    try {
-      await openMenu(app)
-      assert.equal(app.fetchCalls.length, 1)
-      assert.deepEqual(app.fetchCalls, ['/readable-preset/presets'])
-      const error = findClass(app.tree(), 'drp-error')
-      assert.ok(error)
-      const retry = findClass(app.tree(), 'drp-retry')
-      assert.ok(retry)
-      fail = false
-      retry.props.onClick()
-      app.flush()
-      await settle()
-      await settle()
-      app.flush()
-      assert.equal(app.fetchCalls.length, 2)
-      assert.equal(collect(app.tree(), (node) => node.props?.className === 'drp-item').length, 3)
-    } finally {
-      app.unmount()
-      app.restoreFetch()
-    }
-  })
-})
-
-function findClass(tree, className) {
-  return collect(tree, (node) => typeof node.props?.className === 'string'
-    && node.props.className.split(/\s+/).includes(className))[0] ?? null
-}
